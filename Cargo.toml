@@ -6,6 +6,7 @@ members = [
     "crates/soundflex-transport-npcap",
     "crates/soundflex-transport-linux-xdp",
     "crates/soundflex-transport-linux-wsgnf",
+    "crates/soundflex-runtime",
 ]
 
 [workspace.package]

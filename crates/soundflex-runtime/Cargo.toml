@@ -1,0 +1,16 @@
+[package]
+name = "soundflex-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform SoundGrid runtime launcher and glue over soundflex-protocol and platform Layer-2 transports."
+
+[dependencies]
+soundflex-protocol = { path = "../soundflex-protocol" }
+
+[target.'cfg(windows)'.dependencies]
+soundflex-transport-npcap = { path = "../soundflex-transport-npcap" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+soundflex-transport-linux-xdp = { path = "../soundflex-transport-linux-xdp" }
+soundflex-transport-linux-wsgnf = { path = "../soundflex-transport-linux-wsgnf" }
