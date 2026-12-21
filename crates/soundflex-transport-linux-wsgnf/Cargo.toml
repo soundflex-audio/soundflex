@@ -1,0 +1,9 @@
+[package]
+name = "soundflex-transport-linux-wsgnf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Linux /dev/wsgnf Layer-2 transport with auto-probing openwsgnf.ko Raw L2 Fast Path and Waves V17.3 wsgnf.ko Legacy compatibility mode."
+
+[dependencies]
+soundflex-protocol = { path = "../soundflex-protocol" }

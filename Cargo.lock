@@ -12,3 +12,24 @@ dependencies = [
 [[package]]
 name = "soundflex-protocol"
 version = "0.1.0"
+
+[[package]]
+name = "soundflex-transport-linux-wsgnf"
+version = "0.1.0"
+dependencies = [
+ "soundflex-protocol",
+]
+
+[[package]]
+name = "soundflex-transport-linux-xdp"
+version = "0.1.0"
+dependencies = [
+ "soundflex-protocol",
+]
+
+[[package]]
+name = "soundflex-transport-npcap"
+version = "0.1.0"
+dependencies = [
+ "soundflex-protocol",
+]

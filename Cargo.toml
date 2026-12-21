@@ -3,6 +3,9 @@ resolver = "2"
 members = [
     "crates/soundflex-protocol",
     "crates/soundflex-devices",
+    "crates/soundflex-transport-npcap",
+    "crates/soundflex-transport-linux-xdp",
+    "crates/soundflex-transport-linux-wsgnf",
 ]
 
 [workspace.package]

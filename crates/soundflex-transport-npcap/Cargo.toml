@@ -1,0 +1,9 @@
+[package]
+name = "soundflex-transport-npcap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Windows runtime-loaded Npcap (wpcap.dll) Layer-2 transport with BPF filtering and MMCSS Pro Audio boost."
+
+[dependencies]
+soundflex-protocol = { path = "../soundflex-protocol" }

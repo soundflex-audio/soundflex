@@ -1,0 +1,9 @@
+[package]
+name = "soundflex-transport-linux-xdp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Linux AF_XDP Layer-2 transport with zero-BTF eBPF SoundGrid filtering, poll+NEED_WAKEUP event-driven I/O, and automatic DRV/ZC -> DRV/COPY -> SKB/COPY fallback."
+
+[dependencies]
+soundflex-protocol = { path = "../soundflex-protocol" }
