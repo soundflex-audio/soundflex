@@ -1,0 +1,11 @@
+[package]
+name = "soundflex-debug"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SoundFlex diagnostic, control-plane, RX WAV, tone generator, and bidirectional loopback CLI."
+
+[dependencies]
+soundflex-devices = { path = "../../crates/soundflex-devices" }
+soundflex-protocol = { path = "../../crates/soundflex-protocol" }
+soundflex-runtime = { path = "../../crates/soundflex-runtime" }
