@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "soundflex-devices"
+version = "0.1.0"
+dependencies = [
+ "soundflex-protocol",
+]
+
+[[package]]
 name = "soundflex-protocol"
 version = "0.1.0"

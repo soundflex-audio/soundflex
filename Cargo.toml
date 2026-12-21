@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/soundflex-protocol",
+    "crates/soundflex-devices",
 ]
 
 [workspace.package]

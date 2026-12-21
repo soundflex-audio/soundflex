@@ -1,0 +1,9 @@
+[package]
+name = "soundflex-devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-allocation no_std SoundGrid device models and tunnel responders built on soundflex-protocol."
+
+[dependencies]
+soundflex-protocol = { path = "../soundflex-protocol" }
