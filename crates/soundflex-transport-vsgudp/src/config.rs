@@ -152,6 +152,132 @@ impl VsgUdpConfig {
         (DEFAULT_AUDIO_PORT, DEFAULT_CTRL_PORT)
     }
 
+    /// Parse a portable endpoint specification string for CLI / runtime `--iface`:
+    /// - Point-to-point: `"<local_ip>:<port>[/<ctrl_port>]-><remote_ip>:<port>[/<ctrl_port>]"`
+    ///   or shorthand `"<remote_ip>:<port>"` (binds `0.0.0.0:<port>` / `[::]:<port>`).
+    /// - Hub mode: `"listen=<local_ip>:<port>[/<ctrl_port>][,allow=<ip1>;<ip2>...]"`.
+    /// - Optional trailing options: `,mtu=<N>`, `,max_mtu=<N>`, `,pmtud=<0|1>`.
+    pub fn parse_spec(spec: &str) -> Result<Self, TransportError> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err(TransportError::InvalidConfig("empty vsgudp endpoint spec"));
+        }
+
+        fn parse_addr_pair(s: &str) -> Result<(SocketAddr, SocketAddr), TransportError> {
+            let s = s.trim();
+            if let Some((main, ctrl_str)) = s.rsplit_once('/') {
+                let audio: SocketAddr = main
+                    .parse()
+                    .map_err(|_| TransportError::InvalidConfig("invalid socket address"))?;
+                let ctrl_port: u16 = ctrl_str
+                    .parse()
+                    .map_err(|_| TransportError::InvalidConfig("invalid control port"))?;
+                Ok((audio, SocketAddr::new(audio.ip(), ctrl_port)))
+            } else {
+                let audio: SocketAddr = s
+                    .parse()
+                    .map_err(|_| TransportError::InvalidConfig("invalid socket address"))?;
+                let ctrl_port = if audio.port() == 0 {
+                    0
+                } else {
+                    audio.port().saturating_add(1)
+                };
+                Ok((audio, SocketAddr::new(audio.ip(), ctrl_port)))
+            }
+        }
+
+        let mut parts = trimmed.split(',');
+        let primary = parts
+            .next()
+            .ok_or(TransportError::InvalidConfig("missing primary vsgudp endpoint"))?
+            .trim();
+
+        let mut cfg = if let Some(listen_part) = primary.strip_prefix("listen=") {
+            let (local_audio, local_ctrl) = parse_addr_pair(listen_part)?;
+            Self::hub(local_audio, local_ctrl, Vec::new())
+        } else if let Some((local_part, remote_part)) = primary.split_once("->") {
+            let (local_audio, local_ctrl) = parse_addr_pair(local_part)?;
+            let (remote_audio, remote_ctrl) = parse_addr_pair(remote_part)?;
+            let mut c = Self::point_to_point(local_audio, remote_audio);
+            c.local_ctrl_addr = local_ctrl;
+            c.peers[0].ctrl_addr = remote_ctrl;
+            c
+        } else {
+            let (remote_audio, remote_ctrl) = parse_addr_pair(primary)?;
+            let bind_ip = if remote_audio.is_ipv6() {
+                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+            };
+            let local_audio = SocketAddr::new(bind_ip, remote_audio.port());
+            let local_ctrl = SocketAddr::new(bind_ip, remote_ctrl.port());
+            let mut c = Self::point_to_point(local_audio, remote_audio);
+            c.local_ctrl_addr = local_ctrl;
+            c.peers[0].ctrl_addr = remote_ctrl;
+            c
+        };
+
+        for opt in parts {
+            let opt = opt.trim();
+            if opt.is_empty() {
+                continue;
+            }
+            let (k, v) = opt
+                .split_once('=')
+                .ok_or(TransportError::InvalidConfig("expected key=value option in vsgudp spec"))?;
+            match k.trim() {
+                "allow" => {
+                    for ip_s in v.split(';').filter(|s| !s.trim().is_empty()) {
+                        let ip: IpAddr = ip_s
+                            .trim()
+                            .parse()
+                            .map_err(|_| TransportError::InvalidConfig("invalid allow IP"))?;
+                        cfg.allowed_ips.push(ip);
+                    }
+                }
+                "mtu" => {
+                    let mtu: u16 = v
+                        .trim()
+                        .parse()
+                        .map_err(|_| TransportError::InvalidConfig("invalid mtu value"))?;
+                    for p in &mut cfg.peers {
+                        p.initial_udp_mtu = mtu;
+                        if p.max_udp_mtu < mtu {
+                            p.max_udp_mtu = mtu;
+                        }
+                    }
+                }
+                "max_mtu" => {
+                    let mtu: u16 = v
+                        .trim()
+                        .parse()
+                        .map_err(|_| TransportError::InvalidConfig("invalid max_mtu value"))?;
+                    for p in &mut cfg.peers {
+                        p.max_udp_mtu = mtu;
+                        if p.initial_udp_mtu > mtu {
+                            p.initial_udp_mtu = mtu;
+                        }
+                    }
+                }
+                "pmtud" => {
+                    cfg.enable_pmtud = match v.trim() {
+                        "0" | "false" | "off" => false,
+                        "1" | "true" | "on" => true,
+                        _ => return Err(TransportError::InvalidConfig("invalid pmtud flag")),
+                    };
+                }
+                _ => {
+                    return Err(TransportError::InvalidConfig(
+                        "unknown option key in vsgudp spec",
+                    ));
+                }
+            }
+        }
+
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
     /// Validate configuration parameters before opening sockets.
     pub fn validate(&self) -> Result<(), TransportError> {
         if self.local_audio_addr.port() != 0 && self.local_audio_addr == self.local_ctrl_addr {

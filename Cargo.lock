@@ -30,6 +30,7 @@ dependencies = [
  "soundflex-transport-linux-wsgnf",
  "soundflex-transport-linux-xdp",
  "soundflex-transport-npcap",
+ "soundflex-transport-vsgudp",
 ]
 
 [[package]]

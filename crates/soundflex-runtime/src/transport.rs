@@ -61,6 +61,8 @@ pub enum TransportChoice {
     WsgnfFast,
     /// Linux `/dev/wsgnf` forcing Waves V17.3 LegacyCompat backend.
     WsgnfLegacy,
+    /// Cross-platform SoundGrid-over-UDP (SG-UDP v1) Layer-3 transport (Windows & Linux).
+    VsgUdp,
 }
 
 impl TransportChoice {
@@ -75,8 +77,9 @@ impl TransportChoice {
             "wsgnf" => Ok(Self::Wsgnf),
             "wsgnf-fast" => Ok(Self::WsgnfFast),
             "wsgnf-legacy" => Ok(Self::WsgnfLegacy),
+            "vsgudp" | "udp" => Ok(Self::VsgUdp),
             other => Err(format!(
-                "invalid --transport `{other}` (expected auto|xdp|xdp-zc|xdp-drv|xdp-skb|wsgnf|wsgnf-fast|wsgnf-legacy|npcap)"
+                "invalid --transport `{other}` (expected auto|vsgudp|xdp|xdp-zc|xdp-drv|xdp-skb|wsgnf|wsgnf-fast|wsgnf-legacy|npcap)"
             )),
         }
     }
@@ -92,6 +95,7 @@ impl TransportChoice {
             Self::Wsgnf => "wsgnf",
             Self::WsgnfFast => "wsgnf-fast",
             Self::WsgnfLegacy => "wsgnf-legacy",
+            Self::VsgUdp => "vsgudp",
         }
     }
 }
@@ -304,22 +308,52 @@ pub fn open_auto_with_ops<P: AutoProbeOps>(
 #[cfg(windows)]
 mod platform {
     use super::*;
+    use soundflex_protocol::eth::MAX_ETH_FRAME_LEN;
+    use soundflex_protocol::transport::FrameTransport;
     use soundflex_transport_npcap::{
         bpf_control_and_rx_audio, bpf_control_only, bpf_loopback, NpcapConfig, NpcapLink,
     };
+    use soundflex_transport_vsgudp::{VsgUdpConfig, VsgUdpTransport};
+
+    enum WindowsBackend {
+        Npcap(NpcapLink),
+        VsgUdp {
+            transport: Box<VsgUdpTransport>,
+            rx_buf: Box<[u8; MAX_ETH_FRAME_LEN]>,
+        },
+    }
 
     pub struct Link {
-        inner: NpcapLink,
+        inner: WindowsBackend,
         summary: String,
     }
 
     impl Link {
         pub fn open(cfg: &TransportConfig) -> Result<Self, TransportError> {
+            if cfg.choice == TransportChoice::VsgUdp {
+                let ucfg =
+                    VsgUdpConfig::parse_spec(&cfg.iface).map_err(|e| TransportError(e.to_string()))?;
+                let transport =
+                    VsgUdpTransport::open(ucfg).map_err(|e| TransportError(e.to_string()))?;
+                let summary = format!(
+                    "[TRANSPORT] vsgudp (audio={}, ctrl={})",
+                    transport.local_audio_addr(),
+                    transport.local_ctrl_addr()
+                );
+                return Ok(Self {
+                    inner: WindowsBackend::VsgUdp {
+                        transport: Box::new(transport),
+                        rx_buf: Box::new([0u8; MAX_ETH_FRAME_LEN]),
+                    },
+                    summary,
+                });
+            }
+
             match cfg.choice {
                 TransportChoice::Auto | TransportChoice::Npcap => {}
                 other => {
                     return Err(TransportError(format!(
-                        "--transport {} is only supported on Linux (Windows uses npcap)",
+                        "--transport {} is only supported on Linux (Windows uses auto|npcap|vsgudp)",
                         other.as_str()
                     )));
                 }
@@ -375,7 +409,10 @@ mod platform {
 
             let inner = NpcapLink::open(&npcap_cfg).map_err(|e| TransportError(e.0))?;
             let summary = format!("[TRANSPORT] npcap (iface={})", cfg.iface);
-            Ok(Self { inner, summary })
+            Ok(Self {
+                inner: WindowsBackend::Npcap(inner),
+                summary,
+            })
         }
 
         pub fn summary(&self) -> &str {
@@ -383,31 +420,63 @@ mod platform {
         }
 
         pub fn recv_borrowed(&mut self) -> Result<Option<RxFrame<'_>>, TransportError> {
-            self.inner
-                .recv_borrowed()
-                .map(|opt| {
-                    opt.map(|f| RxFrame {
-                        data: f.data,
-                        timestamp_us: f.timestamp_us,
+            match &mut self.inner {
+                WindowsBackend::Npcap(l) => l
+                    .recv_borrowed()
+                    .map(|opt| {
+                        opt.map(|f| RxFrame {
+                            data: f.data,
+                            timestamp_us: f.timestamp_us,
+                        })
                     })
-                })
-                .map_err(|e| TransportError(e.0))
+                    .map_err(|e| TransportError(e.0)),
+                WindowsBackend::VsgUdp { transport, rx_buf } => {
+                    match transport.recv_frame(rx_buf.as_mut_slice()) {
+                        Ok(Some((len, ts))) => Ok(Some(RxFrame {
+                            data: &rx_buf[..len],
+                            timestamp_us: ts,
+                        })),
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(TransportError(e.to_string())),
+                    }
+                }
+            }
         }
 
         pub fn recv_into(&mut self, dst: &mut [u8]) -> Result<Option<(usize, u64)>, TransportError> {
-            self.inner.recv_into(dst).map_err(|e| TransportError(e.0))
+            match &mut self.inner {
+                WindowsBackend::Npcap(l) => l.recv_into(dst).map_err(|e| TransportError(e.0)),
+                WindowsBackend::VsgUdp { transport, .. } => transport
+                    .recv_frame(dst)
+                    .map_err(|e| TransportError(e.to_string())),
+            }
         }
 
         pub fn send_raw(&mut self, frame: &[u8]) -> Result<(), TransportError> {
-            self.inner.send_raw(frame).map_err(|e| TransportError(e.0))
+            match &mut self.inner {
+                WindowsBackend::Npcap(l) => l.send_raw(frame).map_err(|e| TransportError(e.0)),
+                WindowsBackend::VsgUdp { transport, .. } => transport
+                    .send_frame(frame)
+                    .map_err(|e| TransportError(e.to_string())),
+            }
         }
 
         pub fn kernel_stats(&self) -> Option<TransportStats> {
-            self.inner.kernel_stats().map(|st| TransportStats {
-                recv: u64::from(st.recv),
-                drop_kernel: u64::from(st.drop_kernel),
-                drop_iface: u64::from(st.drop_iface),
-            })
+            match &self.inner {
+                WindowsBackend::Npcap(l) => l.kernel_stats().map(|st| TransportStats {
+                    recv: u64::from(st.recv),
+                    drop_kernel: u64::from(st.drop_kernel),
+                    drop_iface: u64::from(st.drop_iface),
+                }),
+                WindowsBackend::VsgUdp { transport, .. } => {
+                    let st = transport.stats();
+                    Some(TransportStats {
+                        recv: st.rx_frames_out,
+                        drop_kernel: st.rx_whitelist_dropped + st.rx_unknown_peer_dropped,
+                        drop_iface: st.tx_non_sg_dropped + st.tx_no_peer_dropped,
+                    })
+                }
+            }
         }
     }
 }
@@ -425,9 +494,17 @@ mod platform {
     };
     use std::path::Path;
 
+    use soundflex_protocol::eth::MAX_ETH_FRAME_LEN;
+    use soundflex_protocol::transport::FrameTransport;
+    use soundflex_transport_vsgudp::{VsgUdpConfig, VsgUdpTransport};
+
     enum LinuxBackend {
         Xdp(Box<XdpLink>),
         Wsgnf(Box<WsgnfLink>),
+        VsgUdp {
+            transport: Box<VsgUdpTransport>,
+            rx_buf: Box<[u8; MAX_ETH_FRAME_LEN]>,
+        },
     }
 
     pub struct Link {
@@ -583,8 +660,26 @@ mod platform {
             let (inner, summary) = match cfg.choice {
                 TransportChoice::Npcap => {
                     return Err(TransportError(
-                        "--transport npcap is only supported on Windows (use auto|xdp|xdp-zc|xdp-drv|xdp-skb|wsgnf|wsgnf-fast|wsgnf-legacy)".into(),
+                        "--transport npcap is only supported on Windows (use auto|vsgudp|xdp|xdp-zc|xdp-drv|xdp-skb|wsgnf|wsgnf-fast|wsgnf-legacy)".into(),
                     ));
+                }
+                TransportChoice::VsgUdp => {
+                    let ucfg = VsgUdpConfig::parse_spec(&cfg.iface)
+                        .map_err(|e| TransportError(e.to_string()))?;
+                    let transport =
+                        VsgUdpTransport::open(ucfg).map_err(|e| TransportError(e.to_string()))?;
+                    let desc = format!(
+                        "[TRANSPORT] vsgudp (audio={}, ctrl={})",
+                        transport.local_audio_addr(),
+                        transport.local_ctrl_addr()
+                    );
+                    (
+                        LinuxBackend::VsgUdp {
+                            transport: Box::new(transport),
+                            rx_buf: Box::new([0u8; MAX_ETH_FRAME_LEN]),
+                        },
+                        desc,
+                    )
                 }
                 TransportChoice::Auto => {
                     let mut probe = RealLinuxProbe {
@@ -696,6 +791,16 @@ mod platform {
                         })
                     })
                     .map_err(|e| TransportError(e.0)),
+                LinuxBackend::VsgUdp { transport, rx_buf } => {
+                    match transport.recv_frame(rx_buf.as_mut_slice()) {
+                        Ok(Some((len, ts))) => Ok(Some(RxFrame {
+                            data: &rx_buf[..len],
+                            timestamp_us: ts,
+                        })),
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(TransportError(e.to_string())),
+                    }
+                }
             }
         }
 
@@ -703,6 +808,9 @@ mod platform {
             match &mut self.inner {
                 LinuxBackend::Xdp(l) => l.recv_into(dst).map_err(|e| TransportError(e.0)),
                 LinuxBackend::Wsgnf(l) => l.recv_into(dst).map_err(|e| TransportError(e.0)),
+                LinuxBackend::VsgUdp { transport, .. } => transport
+                    .recv_frame(dst)
+                    .map_err(|e| TransportError(e.to_string())),
             }
         }
 
@@ -710,6 +818,9 @@ mod platform {
             match &mut self.inner {
                 LinuxBackend::Xdp(l) => l.send_raw(frame).map_err(|e| TransportError(e.0)),
                 LinuxBackend::Wsgnf(l) => l.send_raw(frame).map_err(|e| TransportError(e.0)),
+                LinuxBackend::VsgUdp { transport, .. } => transport
+                    .send_frame(frame)
+                    .map_err(|e| TransportError(e.to_string())),
             }
         }
 
@@ -725,6 +836,14 @@ mod platform {
                     drop_kernel: st.drop_kernel,
                     drop_iface: st.drop_iface,
                 }),
+                LinuxBackend::VsgUdp { transport, .. } => {
+                    let st = transport.stats();
+                    Some(TransportStats {
+                        recv: st.rx_frames_out,
+                        drop_kernel: st.rx_whitelist_dropped + st.rx_unknown_peer_dropped,
+                        drop_iface: st.tx_non_sg_dropped + st.tx_no_peer_dropped,
+                    })
+                }
             }
         }
     }

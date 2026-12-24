@@ -456,4 +456,29 @@ mod tests {
         assert!(hub.recv_frame(&mut out).unwrap().is_none());
         assert!(hub.stats().rx_whitelist_dropped >= 1);
     }
+
+    #[test]
+    fn parse_endpoint_specs_for_p2p_and_hub_modes() {
+        let p2p = VsgUdpConfig::parse_spec(
+            "0.0.0.0:58908->10.99.17.37:58908,mtu=1392,max_mtu=1452,pmtud=0",
+        )
+        .unwrap();
+        assert_eq!(p2p.local_audio_addr.port(), 58908);
+        assert_eq!(p2p.local_ctrl_addr.port(), 58909);
+        assert_eq!(p2p.peers.len(), 1);
+        assert_eq!(p2p.peers[0].audio_addr.to_string(), "10.99.17.37:58908");
+        assert_eq!(p2p.peers[0].ctrl_addr.to_string(), "10.99.17.37:58909");
+        assert_eq!(p2p.peers[0].initial_udp_mtu, 1392);
+        assert_eq!(p2p.peers[0].max_udp_mtu, 1452);
+        assert!(!p2p.enable_pmtud);
+
+        let hub = VsgUdpConfig::parse_spec(
+            "listen=0.0.0.0:60000/60002,allow=10.99.17.37;10.99.17.38",
+        )
+        .unwrap();
+        assert!(hub.allow_dynamic_peers);
+        assert_eq!(hub.local_audio_addr.port(), 60000);
+        assert_eq!(hub.local_ctrl_addr.port(), 60002);
+        assert_eq!(hub.allowed_ips.len(), 2);
+    }
 }

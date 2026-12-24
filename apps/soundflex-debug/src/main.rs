@@ -106,9 +106,10 @@ fn print_usage() {
                                     [--tx-lead-samples <auto|N>] [--ring-len <N>] [--cpu <list>] [--duration <sec>]\n\
          \n\
          Transports (--transport):\n\
-           Windows: auto (default) | npcap\n\
+           Windows: auto (default) | npcap | vsgudp\n\
            Linux:   auto (default: DRV+ZC -> DRV+COPY -> /dev/wsgnf -> SKB+COPY) |\n\
-                    xdp | xdp-zc | xdp-drv | xdp-skb | wsgnf | wsgnf-fast | wsgnf-legacy\n\
+                    vsgudp | xdp | xdp-zc | xdp-drv | xdp-skb | wsgnf | wsgnf-fast | wsgnf-legacy\n\
+           (vsgudp --iface spec: local_ip:port->remote_ip:port or listen=0.0.0.0:58908[,allow=ip1;ip2])\n\
          \n\
          Models (--device):\n\
            driver | digigrid-d | digigrid-m | digigrid-q | digigrid-ioc |\n\
@@ -284,10 +285,12 @@ fn parse_args() -> Result<CliArgs, String> {
     }
 
     #[cfg(target_os = "linux")]
-    if matches!(
-        mode,
-        Mode::Ctrl | Mode::RxWav | Mode::Loopback | Mode::Tone
-    ) {
+    if cfg.transport != TransportChoice::VsgUdp
+        && matches!(
+            mode,
+            Mode::Ctrl | Mode::RxWav | Mode::Loopback | Mode::Tone
+        )
+    {
         let hw_mac = soundflex_runtime::iface_hardware_mac(&cfg.iface).map_err(|e| e.to_string())?;
         if !cfg.mac_explicit {
             cfg.mac = hw_mac;
