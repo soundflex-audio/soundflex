@@ -52,3 +52,10 @@ version = "0.1.0"
 dependencies = [
  "soundflex-protocol",
 ]
+
+[[package]]
+name = "soundflex-transport-vsgudp"
+version = "0.1.0"
+dependencies = [
+ "soundflex-protocol",
+]

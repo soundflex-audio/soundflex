@@ -1,0 +1,13 @@
+[package]
+name = "soundflex-transport-vsgudp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SoundGrid-over-UDP (SG-UDP v1) Layer-3 transport with 8-byte semantic audio header compression, channel-aligned MTU slicing, out-of-order control fragmentation, PLPMTUD, and IP/port multi-peer isolation."
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+soundflex-protocol = { path = "../soundflex-protocol" }
