@@ -9,6 +9,7 @@ dependencies = [
  "soundflex-devices",
  "soundflex-protocol",
  "soundflex-runtime",
+ "soundflex-transport-vsgudp",
 ]
 
 [[package]]

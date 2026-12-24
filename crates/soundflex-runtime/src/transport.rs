@@ -116,6 +116,9 @@ pub enum TransportPurpose {
     RxWav { our_mac: Mac },
     /// Low-latency 1 ms wakeup, control + unicast audio for `our_mac`.
     Loopback { our_mac: Mac },
+    /// Low-latency 1 ms wakeup, promiscuous capture of ALL SoundGrid `0x8908` / `0x8100+0x8908`
+    /// control and audio frames (for L2 <-> L3 edge bridges).
+    Bridge,
 }
 
 /// Cross-platform transport open parameters.
@@ -274,7 +277,7 @@ pub fn open_auto_with_ops<P: AutoProbeOps>(
             Ok((link, WsgnfProbeKind::LegacyCompat, _))
                 if matches!(
                     purpose,
-                    TransportPurpose::Meter | TransportPurpose::PassiveCapture { .. }
+                    TransportPurpose::Meter | TransportPurpose::PassiveCapture { .. } | TransportPurpose::Bridge
                 ) =>
             {
                 drop(link);
@@ -404,6 +407,15 @@ mod platform {
                 },
                 TransportPurpose::Loopback { our_mac } => {
                     NpcapConfig::loopback(cfg.iface.clone(), our_mac)
+                }
+                TransportPurpose::Bridge => NpcapConfig {
+                    iface: cfg.iface.clone(),
+                    promisc: true,
+                    timeout_ms: 1,
+                    buffer_bytes: 8 * 1024 * 1024,
+                    immediate_mode: true,
+                    bpf_filter: "ether proto 0x8908 or (vlan and ether proto 0x8908)".to_string(),
+                    mintocopy: Some(0),
                 }
             };
 
@@ -570,6 +582,10 @@ mod platform {
                 .with_drop_self_src(true)
                 .with_timeout_ms(5),
             TransportPurpose::Loopback { our_mac } => XdpConfig::loopback(iface, our_mac),
+            TransportPurpose::Bridge => XdpConfig::new(iface)
+                .with_soundgrid_filter(XdpSgFilter::All)
+                .with_drop_self_src(false)
+                .with_timeout_ms(1),
         };
         base.with_mode(mode)
     }
@@ -604,6 +620,10 @@ mod platform {
                 .with_drop_self_src(true)
                 .with_timeout_ms(5),
             TransportPurpose::Loopback { our_mac } => WsgnfConfig::loopback(iface, our_mac),
+            TransportPurpose::Bridge => WsgnfConfig::new(iface)
+                .with_soundgrid_filter(WsgnfSgFilter::All)
+                .with_drop_self_src(false)
+                .with_timeout_ms(1),
         };
         base.with_backend(backend)
     }
@@ -730,7 +750,7 @@ mod platform {
                     let link = WsgnfLink::open(&wcfg).map_err(|e| TransportError(e.0))?;
                     if matches!(
                         cfg.purpose,
-                        TransportPurpose::Meter | TransportPurpose::PassiveCapture { .. }
+                        TransportPurpose::Meter | TransportPurpose::PassiveCapture { .. } | TransportPurpose::Bridge
                     ) && matches!(link.active_backend(), ActiveBackend::LegacyCompat)
                     {
                         drop(link);
@@ -750,7 +770,7 @@ mod platform {
                 TransportChoice::WsgnfLegacy => {
                     if matches!(
                         cfg.purpose,
-                        TransportPurpose::Meter | TransportPurpose::PassiveCapture { .. }
+                        TransportPurpose::Meter | TransportPurpose::PassiveCapture { .. } | TransportPurpose::Bridge
                     ) {
                         return Err(TransportError(
                             "passive/meter capture is incompatible with `--transport wsgnf-legacy` (LegacyCompat only receives configured unicast audio bundles, not unconfigured third-party streams); use `--transport auto`, `wsgnf-fast`, or `xdp-skb`".into(),

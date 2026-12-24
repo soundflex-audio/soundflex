@@ -9,3 +9,4 @@ description = "SoundFlex diagnostic, control-plane, RX WAV, tone generator, and 
 soundflex-devices = { path = "../../crates/soundflex-devices" }
 soundflex-protocol = { path = "../../crates/soundflex-protocol" }
 soundflex-runtime = { path = "../../crates/soundflex-runtime" }
+soundflex-transport-vsgudp = { path = "../../crates/soundflex-transport-vsgudp" }

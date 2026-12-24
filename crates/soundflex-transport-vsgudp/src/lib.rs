@@ -20,6 +20,7 @@ pub mod config;
 pub mod error;
 #[cfg(feature = "std")]
 pub mod peer;
+pub mod playout;
 pub mod reasm;
 #[cfg(feature = "std")]
 pub mod sockopt;
@@ -30,6 +31,7 @@ pub mod wire;
 pub mod transport;
 
 pub use error::TransportError;
+pub use playout::{delay_ms_to_samples, EnqueueResult, FixedDelayPlayoutRing, PlayoutStats};
 pub use stats::{PeerStats, TransportStats};
 pub use wire::{
     AudioSliceMeta, CompressibleAudio, FlowTuple, MsgType, Packet, DEFAULT_AUDIO_PORT,
@@ -480,5 +482,61 @@ mod tests {
         assert_eq!(hub.local_audio_addr.port(), 60000);
         assert_eq!(hub.local_ctrl_addr.port(), 60002);
         assert_eq!(hub.allowed_ips.len(), 2);
+    }
+
+    #[test]
+    fn fixed_delay_playout_ring_shifts_timestamps_and_handles_late_underrun() {
+        assert_eq!(delay_ms_to_samples(5, 48_000, 8), 240);
+        assert_eq!(delay_ms_to_samples(5, 48_000, 32), 256);
+        assert_eq!(delay_ms_to_samples(10, 48_000, 8), 480);
+
+        let mut ring: Box<FixedDelayPlayoutRing<2, 64>> =
+            FixedDelayPlayoutRing::new_boxed(5, 48_000, true);
+        let chs = vec![vec![0.25f32; 8], vec![-0.5f32; 8]];
+
+        // Master clock starts at 1000; DSP returns frame T=1000 1.2 ms later (target = 1240).
+        let mut emitted = Vec::new();
+        ring.on_master_tick(1000, 0, |f| emitted.push(f.to_vec()));
+        assert!(emitted.is_empty());
+
+        let ret_1000 = build_audio_eth(MAC_DSP, MAC_IO, 0x240d_9784, 1000, 8, 0, &chs);
+        let res = ring.enqueue_downlink(&ret_1000, 1_200);
+        assert!(matches!(res, EnqueueResult::Queued { target_ts: 1240, .. }));
+
+        // Master ticks up to 1232 -> still holding (not due yet).
+        for step in 1..30u32 {
+            ring.on_master_tick(1000 + step * 8, u64::from(step) * 167, |f| {
+                emitted.push(f.to_vec())
+            });
+        }
+        assert!(emitted.is_empty());
+
+        // Master reaches 1240 (exact 5.00 ms later) -> emits frame with rewritten sample_time=1240!
+        ring.on_master_tick(1240, 5_000, |f| emitted.push(f.to_vec()));
+        assert_eq!(emitted.len(), 1);
+        let p0 = parse_audio_packet(parse_eth_frame(&emitted[0]).unwrap().payload).unwrap();
+        assert_eq!(p0.header.sample_time, 1240);
+        let mut out0 = [0f32; 8];
+        p0.read_channel_f32(0, &mut out0).unwrap();
+        assert!((out0[0] - 0.25).abs() < 1e-6);
+        assert_eq!(ring.stats.emitted_on_time, 1);
+
+        // Frame T=1008 misses its 1248 deadline -> ring emits valid silence frame at 1248!
+        emitted.clear();
+        ring.on_master_tick(1248, 5_167, |f| emitted.push(f.to_vec()));
+        assert_eq!(emitted.len(), 1);
+        let p_sil = parse_audio_packet(parse_eth_frame(&emitted[0]).unwrap().payload).unwrap();
+        assert_eq!(p_sil.header.sample_time, 1248);
+        p_sil.read_channel_f32(0, &mut out0).unwrap();
+        assert_eq!(out0, [0.0; 8]);
+        assert_eq!(ring.stats.late_underruns, 1);
+
+        // Late arrival of T=1008 after 1248 already emitted -> cleanly dropped!
+        let ret_1008_late = build_audio_eth(MAC_DSP, MAC_IO, 0x240d_9784, 1008, 8, 0, &chs);
+        assert!(matches!(
+            ring.enqueue_downlink(&ret_1008_late, 5_400),
+            EnqueueResult::LateDropped { target_ts: 1248 }
+        ));
+        assert_eq!(ring.stats.late_drops, 1);
     }
 }

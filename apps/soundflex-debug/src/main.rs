@@ -1,7 +1,9 @@
+mod edge_bridge;
 mod loopback;
 mod tone;
 mod wav;
 
+use edge_bridge::{run_edge_bridge, EdgeBridgeConfig};
 use loopback::{run_loopback, LoopbackConfig};
 use soundflex_devices::AnyDevice;
 use soundflex_protocol::audio::parse_audio_packet;
@@ -46,6 +48,7 @@ enum Mode {
     RxWav,
     Loopback,
     Tone,
+    EdgeBridge,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,6 +87,10 @@ struct CliArgs {
     freq_hz: f64,
     level_db: f64,
     tone_ch: usize,
+    udp_spec: String,
+    delay_ms: u32,
+    sample_rate: u32,
+    master_mac: Option<Mac>,
 }
 
 fn print_usage() {
@@ -104,6 +111,8 @@ fn print_usage() {
            soundflex-debug tone     [--iface <IFACE>] [--transport <mode>] [--mac <aa:bb:..>] [--hostname <name>] [--channels <N>]\n\
                                     [--device <model>] [--freq <Hz>] [--level-db <dBFS>] [--tone-ch <N>]\n\
                                     [--tx-lead-samples <auto|N>] [--ring-len <N>] [--cpu <list>] [--duration <sec>]\n\
+           soundflex-debug edge-bridge --iface <L2_IFACE> --udp <local->remote> [--transport <mode>]\n\
+                                    [--delay-ms <N>] [--rate <48000>] [--master-mac <aa:bb:..>] [--cpu <list>] [--duration <sec>]\n\
          \n\
          Transports (--transport):\n\
            Windows: auto (default) | npcap | vsgudp\n\
@@ -134,6 +143,7 @@ fn parse_args() -> Result<CliArgs, String> {
         "rx-wav" => Mode::RxWav,
         "loopback" => Mode::Loopback,
         "tone" => Mode::Tone,
+        "edge-bridge" => Mode::EdgeBridge,
         "-h" | "--help" | "help" => {
             print_usage();
             std::process::exit(0);
@@ -162,11 +172,15 @@ fn parse_args() -> Result<CliArgs, String> {
         freq_hz: DEFAULT_TONE_FREQ_HZ,
         level_db: DEFAULT_TONE_LEVEL_DB,
         tone_ch: DEFAULT_TONE_CHANNEL,
+        udp_spec: String::new(),
+        delay_ms: 5,
+        sample_rate: 48_000,
+        master_mac: None,
     };
 
     while let Some(flag) = args.next() {
         match flag.as_str() {
-            "--ring-len" | "--cpu" if matches!(mode, Mode::Loopback | Mode::Tone) => {
+            "--ring-len" | "--cpu" if matches!(mode, Mode::Loopback | Mode::Tone | Mode::EdgeBridge) => {
                 let value = args
                     .next()
                     .ok_or_else(|| format!("{flag} requires a value"))?;
@@ -268,6 +282,23 @@ fn parse_args() -> Result<CliArgs, String> {
             "--tone-ch" => {
                 let s = args.next().ok_or("--tone-ch requires a value")?;
                 cfg.tone_ch = s.parse().map_err(|_| format!("invalid --tone-ch: {s}"))?;
+            }
+            "--udp" => {
+                cfg.udp_spec = args.next().ok_or("--udp requires a value")?;
+            }
+            "--delay-ms" => {
+                let s = args.next().ok_or("--delay-ms requires a value")?;
+                cfg.delay_ms = s.parse().map_err(|_| format!("invalid --delay-ms: {s}"))?;
+            }
+            "--rate" => {
+                let s = args.next().ok_or("--rate requires a value")?;
+                cfg.sample_rate = s.parse().map_err(|_| format!("invalid --rate: {s}"))?;
+            }
+            "--master-mac" => {
+                let s = args.next().ok_or("--master-mac requires a value")?;
+                cfg.master_mac = Some(
+                    Mac::parse_str(&s).ok_or_else(|| format!("invalid --master-mac: {s}"))?,
+                );
             }
             "-h" | "--help" => {
                 print_usage();
@@ -1090,6 +1121,22 @@ fn main() {
             ),
             Err(e) => Err(e),
         },
+        Mode::EdgeBridge => {
+            if args.udp_spec.is_empty() {
+                Err("edge-bridge requires --udp <local_ip:port->remote_ip:port>".to_string())
+            } else {
+                run_edge_bridge(&EdgeBridgeConfig {
+                    l2_iface: args.iface,
+                    l2_transport: args.transport,
+                    udp_spec: args.udp_spec,
+                    delay_ms: args.delay_ms,
+                    sample_rate: args.sample_rate,
+                    master_mac: args.master_mac,
+                    cpu_mask: args.pk.cpu_mask,
+                    duration_sec: args.duration_sec,
+                })
+            }
+        }
     };
     if let Err(e) = res {
         eprintln!("fatal: {e}");
