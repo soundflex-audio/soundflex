@@ -2433,3 +2433,138 @@ fn locked_master_rx_echo_does_not_accelerate_clock_or_runaway() {
     let expected_next = clk_stamps.last().unwrap().1.wrapping_add(32);
     assert_eq!(after_clk, vec![expected_next]);
 }
+
+#[test]
+fn locked_master_fpp8_bidir_recovered_mode_never_rewinds_wire_timestamps() {
+    let profile = test_compact_hw(OUR_MAC);
+    engine!(dp, profile, TxClockMode::Recovered, 4096);
+
+    let claim = build_ctrl_eth(CTRL_MAC, OUR_MAC, SVC_DEV, SVC_VER_DEV, OP_DEV_CLAIM, 0x01, &[]);
+    frame(&mut dp, &claim, 1_000, |_| {});
+    let mut am = OUR_MAC.0.to_vec();
+    am.extend([1, 2]);
+    am.extend(48_000u32.to_le_bytes());
+    am.extend([0; 4]);
+    frame(
+        &mut dp,
+        &build_ctrl_eth(
+            CTRL_MAC,
+            OUR_MAC,
+            SVC_CLOCK,
+            SVC_VER_CLOCK,
+            OP_CLOCK_ANNOUNCE_MASTER,
+            0x02,
+            &am,
+        ),
+        2_000,
+        |_| {},
+    );
+
+    let tok = 0x240d_9784u32;
+    let cfg = build_set_config_body(
+        tok,
+        48_000,
+        OUR_MAC,
+        &[(PEER_MAC, 0, 0, 8, &[0, 1])],
+        &[(PEER_MAC, 0, 8, &[(0, 0), (1, 1)])],
+    );
+    frame(
+        &mut dp,
+        &build_ctrl_eth(
+            CTRL_MAC,
+            OUR_MAC,
+            SVC_STREAM,
+            SVC_VER_STREAM,
+            OP_STREAM_SET_CONFIG,
+            0,
+            &cfg,
+        ),
+        3_000,
+        |_| {},
+    );
+    let mut act = tok.to_le_bytes().to_vec();
+    act.extend([0, 0]);
+    frame(
+        &mut dp,
+        &build_ctrl_eth(
+            CTRL_MAC,
+            OUR_MAC,
+            SVC_STREAM,
+            SVC_VER_STREAM,
+            OP_STREAM_ACTIVATE_CONFIG,
+            0,
+            &act,
+        ),
+        4_000,
+        |_| {},
+    );
+
+    // Run 60 ms (~360 packets at 48 kHz / fpp=8) where DSP echoes every TX packet back
+    // 120 us later carrying the exact emitted sample_time.
+    let mut now = 4_000u64;
+    let mut aud_stamps: Vec<u32> = Vec::new();
+    let mut pending_echo: Vec<(u64, u32)> = Vec::new();
+    let tone = [0.125f32; 8];
+
+    while aud_stamps.is_empty() {
+        let due = dp.next_deadline_us(now).unwrap();
+        assert!(due > now && due < 300_000);
+        now = due;
+        dp.drive_due(now, &mut Processing::Passthrough, |w| {
+            if let Some(eth) = parse_eth_frame(w) {
+                if let Some(pkt) = parse_audio_packet(eth.payload) {
+                    if pkt.available_channels() > 0 {
+                        aud_stamps.push(pkt.header.sample_time);
+                        pending_echo.push((now + 120, pkt.header.sample_time));
+                    }
+                }
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    }
+
+    let end_us = now + 60_000;
+    while now < end_us {
+        let next_echo = pending_echo.first().map(|&(t, _)| t).unwrap_or(u64::MAX);
+        let next_due = dp.next_deadline_us(now).unwrap_or(u64::MAX);
+        let step = next_echo.min(next_due).min(end_us);
+        assert!(step >= now);
+        now = step;
+
+        while pending_echo.first().is_some_and(|&(t, _)| t <= now) {
+            let (_, st) = pending_echo.remove(0);
+            let rx = build_audio_eth(PEER_MAC, OUR_MAC, tok, st, 8, 0, &[&tone, &tone]);
+            let _ = accept(&mut dp, &rx, now);
+        }
+
+        dp.drive_due(now, &mut Processing::Passthrough, |w| {
+            if let Some(eth) = parse_eth_frame(w) {
+                if let Some(pkt) = parse_audio_packet(eth.payload) {
+                    if pkt.available_channels() > 0 {
+                        aud_stamps.push(pkt.header.sample_time);
+                        pending_echo.push((now + 120, pkt.header.sample_time));
+                    }
+                }
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    }
+
+    assert!(
+        (350..=370).contains(&aud_stamps.len()),
+        "expected ~360 fpp=8 TX packets in 60 ms, got {}",
+        aud_stamps.len()
+    );
+    for pair in aud_stamps.windows(2) {
+        let diff = pair[1].wrapping_sub(pair[0]) as i32;
+        assert!(
+            diff > 0 && diff <= 16,
+            "wire sample_time must never rewind or jump wildly: {} -> {} (diff={})",
+            pair[0],
+            pair[1],
+            diff
+        );
+    }
+}

@@ -1198,6 +1198,10 @@ impl<'a> AudioDatapath<'a> {
         let fallback = m - route.grace;
         let target = if rx_end == i64::MAX || rx_active < usize::from(route.audio_rx_count) {
             fallback
+        } else if self.locked {
+            // A locked clock master must never advance its processing frontier past its own
+            // monotonic clock `m` due to echoed RX timestamps.
+            fallback.max(rx_end.min(m))
         } else {
             fallback.max(rx_end)
         };
@@ -1520,7 +1524,16 @@ impl<'a> AudioDatapath<'a> {
                 if p + step <= target {
                     self.dirty = true;
                 }
-                deadline = deadline.min(p + step + r.grace);
+                // On a locked clock master, wake at the next sample boundary `p + step`
+                // (or `p + step + r.grace` when trailing behind by grace) so steady-state
+                // bidirectional audio paces cleanly at `fpp / sample_rate` without stalling
+                // for `r.grace` whenever RX arrives slightly ahead of `m`.
+                let next_st = if self.locked {
+                    (p + step).max(m + 1)
+                } else {
+                    p + step + r.grace
+                };
+                deadline = deadline.min(next_st.min(p + step + r.grace));
             }
             let recovered_m = self.core.recovered_sample_time(now).map(|st| expand(m, st));
             self.stats.clock_recovered = recovered_m.is_some();
@@ -1559,10 +1572,33 @@ impl<'a> AudioDatapath<'a> {
                         } else {
                             let newest = self.tx_wire_st[index] + (ready_blocks - 1) * step;
                             let max_late = 2 * step;
-                            let max_early = (4 * step).max(r.grace);
-                            if m_now - newest > max_late || newest - m_now > max_early {
-                                self.tx_wire_st[index] = target_first;
-                                self.stats.tx_skips += 1;
+                            let max_early = if self.locked {
+                                4 * step
+                            } else {
+                                (4 * step).max(r.grace)
+                            };
+                            if m_now - newest > max_late {
+                                if target_first > self.tx_wire_st[index] {
+                                    self.tx_wire_st[index] = target_first;
+                                    self.stats.tx_skips += 1;
+                                }
+                            } else if newest - m_now > max_early {
+                                // Drop stale queued blocks in tx_read instead of rewinding wire_st
+                                // backwards (which causes duplicate/out-of-order timestamps on wire).
+                                let keep = ((target_newest - self.tx_wire_st[index]) / step + 1)
+                                    .clamp(1, ready_blocks);
+                                let desired_read = last - (keep - 1) * step;
+                                if desired_read > self.tx_read[index] {
+                                    self.tx_read[index] = desired_read;
+                                    self.stats.tx_skips += 1;
+                                } else if self.tx_wire_st[index] - m_now > CLOCK_JUMP / 2 {
+                                    self.tx_wire_st[index] = target_first;
+                                    self.stats.tx_skips += 1;
+                                } else {
+                                    // Modestly ahead of live clock: hold TX until clock catches up.
+                                    self.dirty = true;
+                                    continue;
+                                }
                             }
                         }
                     } else if !self.tx_wire_anchored[index] {
