@@ -414,7 +414,7 @@ mod platform {
                     timeout_ms: 1,
                     buffer_bytes: 8 * 1024 * 1024,
                     immediate_mode: true,
-                    bpf_filter: "ether proto 0x8908 or (vlan and ether proto 0x8908)".to_string(),
+                    bpf_filter: "(ether[12:2] == 0x8908) or (ether[12:2] == 0x8100 and ether[16:2] == 0x8908)".to_string(),
                     mintocopy: Some(0),
                 }
             };
