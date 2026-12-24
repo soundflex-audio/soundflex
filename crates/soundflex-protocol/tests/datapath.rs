@@ -2260,3 +2260,176 @@ fn multi_lv1_foreign_master_beacons_never_pollute_clock_recovery() {
     frame(&mut hw_dp, &build_beacon_eth(OTHER_MASTER_MAC, 0x9000_0000, 48_000, 0xdead_beef), 10_200, |_| {});
     assert_eq!(hw_dp.core().recovered_sample_time(10_438), None);
 }
+
+#[test]
+fn locked_master_rx_echo_does_not_accelerate_clock_or_runaway() {
+    let profile = test_compact_hw(OUR_MAC);
+    engine!(dp, profile, TxClockMode::Recovered, 4096);
+
+    let claim = build_ctrl_eth(CTRL_MAC, OUR_MAC, SVC_DEV, SVC_VER_DEV, OP_DEV_CLAIM, 0x01, &[]);
+    frame(&mut dp, &claim, 1_000, |_| {});
+    let mut am = OUR_MAC.0.to_vec();
+    am.extend([1, 2]);
+    am.extend(48_000u32.to_le_bytes());
+    am.extend([0; 4]);
+    frame(
+        &mut dp,
+        &build_ctrl_eth(
+            CTRL_MAC,
+            OUR_MAC,
+            SVC_CLOCK,
+            SVC_VER_CLOCK,
+            OP_CLOCK_ANNOUNCE_MASTER,
+            0x02,
+            &am,
+        ),
+        2_000,
+        |_| {},
+    );
+
+    let tok = 0x7ec8_8bc7u32;
+    let cfg = build_set_config_body(
+        tok,
+        48_000,
+        OUR_MAC,
+        &[(PEER_MAC, 0, 0, 32, &[0, 1]), (CTRL_MAC, 1, 1, 32, &[])],
+        &[(CTRL_MAC, 0, 32, &[(0, 0), (1, 1)])],
+    );
+    frame(
+        &mut dp,
+        &build_ctrl_eth(
+            CTRL_MAC,
+            OUR_MAC,
+            SVC_STREAM,
+            SVC_VER_STREAM,
+            OP_STREAM_SET_CONFIG,
+            0,
+            &cfg,
+        ),
+        3_000,
+        |_| {},
+    );
+    let mut act = tok.to_le_bytes().to_vec();
+    act.extend([0, 0]);
+    frame(
+        &mut dp,
+        &build_ctrl_eth(
+            CTRL_MAC,
+            OUR_MAC,
+            SVC_STREAM,
+            SVC_VER_STREAM,
+            OP_STREAM_ACTIVATE_CONFIG,
+            0,
+            &act,
+        ),
+        4_000,
+        |_| {},
+    );
+
+    // Advance until activation emits the first clock-only packet.
+    let mut now = 4_000u64;
+    let mut clk_stamps = Vec::new();
+    let mut aud_stamps = Vec::new();
+    let mut pending_replies: Vec<(u64, u32)> = Vec::new();
+    let collect = |w: &[u8],
+                   now: u64,
+                   clk_stamps: &mut Vec<(u64, u32)>,
+                   aud_stamps: &mut Vec<(u64, u32)>,
+                   pending_replies: &mut Vec<(u64, u32)>| {
+        if let Some(eth) = parse_eth_frame(w) {
+            if let Some(pkt) = parse_audio_packet(eth.payload) {
+                if pkt.available_channels() == 0 {
+                    clk_stamps.push((now, pkt.header.sample_time));
+                    pending_replies.push((now + 90, pkt.header.sample_time));
+                } else {
+                    aud_stamps.push((now, pkt.header.sample_time));
+                }
+            }
+        }
+    };
+
+    while clk_stamps.is_empty() {
+        let due = dp.next_deadline_us(now).unwrap();
+        assert!(due > now && due < 300_000);
+        now = due;
+        dp.drive_due(now, &mut Processing::Passthrough, |w| {
+            collect(w, now, &mut clk_stamps, &mut aud_stamps, &mut pending_replies);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    }
+
+    // Run 20 ms of closed-loop echo where peer replies 90 us after every clock-only packet
+    // carrying the exact same sample_time (end = start + 32 > hw).
+    let start_us = now;
+    let end_us = start_us + 20_000;
+    let tone = [0.125f32; 32];
+    while now < end_us {
+        let next_reply = pending_replies.first().map(|&(t, _)| t).unwrap_or(u64::MAX);
+        let next_due = dp.next_deadline_us(now).unwrap_or(u64::MAX);
+        let step = next_reply.min(next_due).min(end_us);
+        assert!(step >= now);
+        now = step;
+        while pending_replies.first().is_some_and(|&(t, _)| t <= now) {
+            let (_, st) = pending_replies.remove(0);
+            let rx = build_audio_eth(CTRL_MAC, OUR_MAC, tok, st, 32, 0, &[&tone, &tone]);
+            assert!(matches!(accept(&mut dp, &rx, now), Ingest::Audio { .. }));
+        }
+        dp.drive_due(now, &mut Processing::Passthrough, |w| {
+            collect(w, now, &mut clk_stamps, &mut aud_stamps, &mut pending_replies);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    }
+
+    // 20 ms at 48 kHz / fpp=32 is 30 intervals (31 packets inclusive of t=0).
+    assert!(
+        (30..=31).contains(&clk_stamps.len()),
+        "expected ~30 clock-only packets in 20 ms, got {} (runaway clock bug)",
+        clk_stamps.len()
+    );
+    assert!(
+        (29..=31).contains(&aud_stamps.len()),
+        "expected ~30 audio TX packets in 20 ms, got {}",
+        aud_stamps.len()
+    );
+    assert_eq!(dp.stats().tx_skips, 0, "must not hit CLOCK_JUMP resync");
+    assert_eq!(dp.stats().ring_overrun, 0);
+    for pair in clk_stamps.windows(2) {
+        assert_eq!(pair[1].1.wrapping_sub(pair[0].1), 32);
+        assert!(
+            pair[1].0.saturating_sub(pair[0].0) >= 600,
+            "clock-only interval collapsed to {} us",
+            pair[1].0.saturating_sub(pair[0].0)
+        );
+    }
+
+    // A far-ahead RX packet triggering ring overrun must NOT corrupt the locked master clock
+    // or advance clock-only TX timestamps past sample_time_now(now).
+    let before_hw = dp.core().sample_time_now(now);
+    let rogue = build_audio_eth(
+        CTRL_MAC,
+        OUR_MAC,
+        tok,
+        before_hw.wrapping_add(8192),
+        32,
+        0,
+        &[&tone, &tone],
+    );
+    assert!(matches!(accept(&mut dp, &rogue, now), Ingest::Audio { .. }));
+    let mut after_clk = Vec::new();
+    dp.drive_due(now + 700, &mut Processing::Passthrough, |w| {
+        if let Some(eth) = parse_eth_frame(w) {
+            if let Some(pkt) = parse_audio_packet(eth.payload) {
+                if pkt.available_channels() == 0 {
+                    after_clk.push(pkt.header.sample_time);
+                }
+            }
+        }
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert_eq!(dp.stats().ring_overrun, 1);
+    let expected_next = clk_stamps.last().unwrap().1.wrapping_add(32);
+    assert_eq!(after_clk, vec![expected_next]);
+}

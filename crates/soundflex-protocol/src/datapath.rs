@@ -998,6 +998,9 @@ impl<'a> AudioDatapath<'a> {
             );
         }
         let generation = route.generation;
+        if self.locked {
+            self.refresh_locked_master(now);
+        }
         let hw = self.core.profile().is_hardware_io();
         // An older table cannot resurrect a retired stream after activation; for software
         // drivers, superseded unactivated tables (neither active nor pending) are also ignored.
@@ -1054,7 +1057,11 @@ impl<'a> AudioDatapath<'a> {
         if audio {
             let floor = self.proc_next.or(self.rx_floor).unwrap_or(start);
             let overrun = end - floor > self.storage.ring_len as i64;
-            let m_next = self.master.map_or(end, |m| m.max(end));
+            let m_next = if self.locked {
+                self.master.unwrap_or(end)
+            } else {
+                self.master.map_or(end, |m| m.max(end))
+            };
             let stalled = !overrun
                 && self.active.is_some_and(|a| {
                     let r = &self.routes[a];
@@ -1079,7 +1086,7 @@ impl<'a> AudioDatapath<'a> {
                 if !overrun && anchor > floor && anchor - floor < self.storage.ring_len as i64 {
                     self.resync_advance(floor, anchor, generation);
                 } else {
-                    self.resync(anchor);
+                    self.resync_inner(anchor, !self.locked);
                 }
                 idx = self.slots[..self.used]
                     .iter()
@@ -1132,7 +1139,9 @@ impl<'a> AudioDatapath<'a> {
             seen: now,
             audio,
         };
-        self.master = Some(self.master.map_or(end, |m| m.max(end)));
+        if !self.locked {
+            self.master = Some(self.master.map_or(end, |m| m.max(end)));
+        }
         if let Some((p, at)) = self.pending {
             if at.is_some() {
                 self.activate(None);
@@ -1215,7 +1224,9 @@ impl<'a> AudioDatapath<'a> {
             }
         }
         self.used = kept;
-        self.master = Some(max_end);
+        if !self.locked {
+            self.master = Some(max_end);
+        }
         self.proc_next = None;
         self.rx_floor = None;
         if let Some(i) = self.active {
@@ -1231,6 +1242,9 @@ impl<'a> AudioDatapath<'a> {
             let fixed_lead = self.tx_clock.fixed_lead();
             for index in 0..route.nt {
                 let stream = &route.tx[index];
+                if self.locked && stream.count == 0 {
+                    continue;
+                }
                 let step = i64::from(stream.fpp);
                 self.tx_read[index] += align(st - self.tx_read[index], step);
                 if stream.count == 0 {
@@ -1245,10 +1259,25 @@ impl<'a> AudioDatapath<'a> {
             }
         }
     }
+    #[cfg_attr(feature = "inline-hotpath", inline(always))]
+    fn refresh_locked_master(&mut self, now: u64) {
+        let stamp = self.core.sample_time_now(now);
+        let hw = self.master.map_or(i64::from(stamp), |m| expand(m, stamp));
+        if self.master.is_some_and(|m| (hw - m).abs() > CLOCK_JUMP) {
+            self.resync(hw);
+        }
+        self.master = Some(self.master.map_or(hw, |m| m.max(hw)));
+    }
     #[cfg_attr(feature = "inline-hotpath", cold, inline(never))]
     fn resync(&mut self, st: i64) {
+        self.resync_inner(st, true);
+    }
+    #[cfg_attr(feature = "inline-hotpath", cold, inline(never))]
+    fn resync_inner(&mut self, st: i64, reset_master: bool) {
         self.clear();
-        self.master = Some(st);
+        if reset_master {
+            self.master = Some(st);
+        }
         self.proc_next = None;
         if let Some(i) = self.active {
             let route = &self.routes[i];
@@ -1262,6 +1291,9 @@ impl<'a> AudioDatapath<'a> {
             let fixed_lead = self.tx_clock.fixed_lead();
             for index in 0..route.nt {
                 let stream = &route.tx[index];
+                if !reset_master && stream.count == 0 {
+                    continue;
+                }
                 let step = i64::from(stream.fpp);
                 self.tx_read[index] += align(st - self.tx_read[index], step);
                 if stream.count == 0 {
@@ -1430,12 +1462,7 @@ impl<'a> AudioDatapath<'a> {
         self.dirty = false;
         self.audio_due = None;
         if self.locked {
-            let stamp = self.core.sample_time_now(now);
-            let hw = self.master.map_or(i64::from(stamp), |m| expand(m, stamp));
-            if self.master.is_some_and(|m| (hw - m).abs() > CLOCK_JUMP) {
-                self.resync(hw);
-            }
-            self.master = Some(self.master.map_or(hw, |m| m.max(hw)));
+            self.refresh_locked_master(now);
         }
         let Some(m) = self.master else { return Ok(()) };
         // Software-driver routes with RX streams activate on the first packet of the new
