@@ -34,6 +34,9 @@
 #define OPENWSGNF_TX_HEADROOM (NET_SKB_PAD + 64u)
 #define OPENWSGNF_SKB_TOTAL_ALLOC (WSGNF_SKB_ALLOC_LEN + OPENWSGNF_TX_HEADROOM + 16u)
 
+/* Max staging slots for Legacy RX lockstep buffering (strictly <= half of 128-slot matrix). */
+#define OPENWSGNF_LEGACY_STAGING_SIZE 64u
+
 struct openwsgnf_net;
 
 struct openwsgnf_ctx {
@@ -53,6 +56,11 @@ struct openwsgnf_ctx {
     struct packet_type legacy_pt;
     int legacy_enable_refcnt;
     spinlock_t legacy_rx_lock;
+    u8 legacy_staging[OPENWSGNF_LEGACY_STAGING_SIZE];
+    u32 legacy_staging_head;
+    u32 legacy_staging_tail;
+    u32 legacy_staging_max;
+    u64 legacy_staging_drop;
 
     /* Fast Path (Raw L2 ring) state */
     bool fast_configured;
@@ -89,6 +97,10 @@ struct sk_buff *openwsgnf_take_tx_skb(struct openwsgnf_ctx *ctx);
 void openwsgnf_clear_mcast_locked(struct openwsgnf_ctx *ctx);
 int openwsgnf_add_mcast_locked(struct openwsgnf_ctx *ctx, const u8 mac[ETH_ALEN]);
 int openwsgnf_del_mcast_locked(struct openwsgnf_ctx *ctx, const u8 mac[ETH_ALEN]);
+
+/* Legacy V17.3 buffered lockstep parameters (openwsgnf_main.c) */
+extern unsigned int legacy_jitter_slots;
+extern unsigned int legacy_max_inflight;
 
 /* Legacy V17.3 ABI implementation (openwsgnf_legacy.c) */
 void openwsgnf_legacy_clear_shared(struct wsgnf_shared *shared);

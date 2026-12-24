@@ -20,7 +20,17 @@
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("SoundFlex Project");
 MODULE_DESCRIPTION("Dual-mode SoundGrid L2 driver (V17.3 wsgnf ABI + Raw L2 Fast Path)");
-MODULE_VERSION("2.1");
+MODULE_VERSION("2.2");
+
+unsigned int legacy_jitter_slots;
+module_param(legacy_jitter_slots, uint, 0644);
+MODULE_PARM_DESC(legacy_jitter_slots,
+                 "Legacy RX staging buffer depth in slots (0=direct passthrough, 1..64=lockstep buffered)");
+
+unsigned int legacy_max_inflight = 1;
+module_param(legacy_max_inflight, uint, 0644);
+MODULE_PARM_DESC(legacy_max_inflight,
+                 "Max in-flight slots in shared rx_queue when buffered mode is enabled (1..2)");
 
 static unsigned int openwsgnf_net_id;
 static dev_t g_wsgnf_devno;
@@ -161,6 +171,17 @@ int openwsgnf_del_mcast_locked(struct openwsgnf_ctx *ctx, const u8 mac[ETH_ALEN]
  * Procfs: /proc/net/wsgnf/debug and /proc/net/wsgnf/stats (exact V17.3 format)
  * ============================================================================ */
 
+static struct openwsgnf_ctx *wsgnf_proc_pick_ctx_locked(struct openwsgnf_net *net_priv)
+{
+    struct openwsgnf_ctx *ctx;
+
+    list_for_each_entry(ctx, &net_priv->ctx_list, list_node) {
+        if (ctx->legacy_enable_refcnt > 0)
+            return ctx;
+    }
+    return list_first_entry(&net_priv->ctx_list, struct openwsgnf_ctx, list_node);
+}
+
 static int wsgnf_proc_show_debug(struct seq_file *m, void *v)
 {
     struct openwsgnf_net *net_priv = m->private;
@@ -170,7 +191,7 @@ static int wsgnf_proc_show_debug(struct seq_file *m, void *v)
     if (list_empty(&net_priv->ctx_list)) {
         seq_puts(m, "Device not opened\n");
     } else {
-        ctx = list_first_entry(&net_priv->ctx_list, struct openwsgnf_ctx, list_node);
+        ctx = wsgnf_proc_pick_ctx_locked(net_priv);
         seq_printf(m, "timestamp: 0x%x\n", READ_ONCE(ctx->shared->working_timestamp));
     }
     mutex_unlock(&net_priv->lock);
@@ -187,9 +208,18 @@ static int wsgnf_proc_show_stats(struct seq_file *m, void *v)
         seq_puts(m, "Device not opened\n");
     } else {
         struct wsgnf_stats st;
+        unsigned long flags;
+        u32 staging_depth, staging_max;
+        u64 staging_drop;
 
-        ctx = list_first_entry(&net_priv->ctx_list, struct openwsgnf_ctx, list_node);
+        ctx = wsgnf_proc_pick_ctx_locked(net_priv);
         st = ctx->shared->stats;
+        spin_lock_irqsave(&ctx->legacy_rx_lock, flags);
+        staging_depth = ctx->legacy_staging_head - ctx->legacy_staging_tail;
+        staging_max = ctx->legacy_staging_max;
+        staging_drop = ctx->legacy_staging_drop;
+        spin_unlock_irqrestore(&ctx->legacy_rx_lock, flags);
+
         seq_printf(m, "audio_rx_frames: %llu\n", st.audio_rx_frames);
         seq_printf(m, "audio_tx_frames: %llu\n", st.audio_tx_frames);
         seq_printf(m, "tx_queue_failed: %llu\n", st.tx_queue_failed);
@@ -206,6 +236,11 @@ static int wsgnf_proc_show_stats(struct seq_file *m, void *v)
         seq_printf(m, "shellinfo_rx_frames: %llu\n", st.shellinfo_rx_frames);
         seq_printf(m, "rx filter drop: %llu\n", st.rx_filter_drop);
         seq_printf(m, "rx_ioctl_skip: %llu\n", st.rx_ioctl_skip);
+        seq_printf(m, "legacy_jitter_slots: %u\n", READ_ONCE(legacy_jitter_slots));
+        seq_printf(m, "legacy_max_inflight: %u\n", READ_ONCE(legacy_max_inflight));
+        seq_printf(m, "staging_depth: %u\n", staging_depth);
+        seq_printf(m, "staging_max: %u\n", staging_max);
+        seq_printf(m, "staging_drop: %llu\n", staging_drop);
     }
     mutex_unlock(&net_priv->lock);
     return 0;

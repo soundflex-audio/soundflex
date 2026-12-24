@@ -42,6 +42,43 @@ static inline void cfg_unlock(struct wsgnf_shared *shared)
     smp_store_release(&shared->cfg_lock, 0u);
 }
 
+static inline void openwsgnf_legacy_reset_staging_locked(struct openwsgnf_ctx *ctx)
+{
+    ctx->legacy_staging_head = 0;
+    ctx->legacy_staging_tail = 0;
+}
+
+static void openwsgnf_legacy_pump_rx_locked(struct openwsgnf_ctx *ctx, u32 max_inflight)
+{
+    struct wsgnf_shared *shared = ctx->shared;
+    u8 head, tail, inflight;
+
+    if (!shared || ctx->legacy_staging_head == ctx->legacy_staging_tail)
+        return;
+
+    head = shared->rx_queue_head;
+    tail = READ_ONCE(shared->rx_queue_tail);
+    inflight = (u8)(head - tail);
+
+    while (ctx->legacy_staging_head != ctx->legacy_staging_tail &&
+           inflight < max_inflight) {
+        u8 free_space = (u8)(tail - head + WSGNF_RX_QUEUE_SIZE);
+        u8 slot;
+
+        if (free_space == 0) {
+            shared->stats.rx_queue_full++;
+            break;
+        }
+        slot = ctx->legacy_staging[ctx->legacy_staging_tail &
+                                   (OPENWSGNF_LEGACY_STAGING_SIZE - 1u)];
+        ctx->legacy_staging_tail++;
+        shared->rx_queue[head & (WSGNF_RX_QUEUE_SIZE - 1u)] = slot;
+        head++;
+        inflight++;
+    }
+    smp_store_release(&shared->rx_queue_head, head);
+}
+
 void openwsgnf_legacy_clear_shared(struct wsgnf_shared *shared)
 {
     u32 i;
@@ -294,7 +331,8 @@ static int legacy_rx_driver(struct openwsgnf_ctx *ctx, const u8 *data, size_t da
             shared->configs[old_idx].conf_id = 0;
             active_idx = use_idx;
             is_alt_cfg = false;
-            /* Reset working timeline to the new config's first packet */
+            /* Reset working timeline and discard pre-switch staged slots */
+            openwsgnf_legacy_reset_staging_locked(ctx);
             shared->working_timestamp = pkt_ts;
             shared->working_buff_idx = (pkt_ts >> ts_shift) & WSGNF_ARRIVAL_SLOT_MASK;
         }
@@ -335,6 +373,7 @@ static int legacy_rx_driver(struct openwsgnf_ctx *ctx, const u8 *data, size_t da
                 u32 missed = (u32)(pkt_ts - exp) / pkt_block_size;
 
                 shared->stats.resync++;
+                openwsgnf_legacy_reset_staging_locked(ctx);
                 cfg->rx_bundle_stats[bundle_handle].missed_frames += missed;
                 memset(cfg->arrival_bitmap, 0, sizeof(cfg->arrival_bitmap));
                 shared->working_timestamp = pkt_ts;
@@ -493,26 +532,59 @@ static int openwsgnf_legacy_filter_func(struct sk_buff *skb,
         shared->stats.audio_rx_frames++;
         rc = legacy_rx_driver(ctx, skb->data, skb->len);
         if (rc == 1) {
-            u8 head = shared->rx_queue_head;
-            u8 tail = READ_ONCE(shared->rx_queue_tail);
+            u32 jitter_cap = min_t(u32, READ_ONCE(legacy_jitter_slots),
+                                   OPENWSGNF_LEGACY_STAGING_SIZE);
             u8 start = shared->rx_ready_start_idx;
             u8 cnt = shared->rx_ready_count;
             u8 i;
 
-            for (i = 0; i < cnt; i++) {
-                u8 free_space = (u8)(tail - head + WSGNF_RX_QUEUE_SIZE);
+            if (jitter_cap == 0) {
+                u8 head = shared->rx_queue_head;
+                u8 tail = READ_ONCE(shared->rx_queue_tail);
 
-                if (free_space == 0) {
-                    shared->stats.rx_queue_full++;
-                    break;
+                if (ctx->legacy_staging_head != ctx->legacy_staging_tail)
+                    openwsgnf_legacy_reset_staging_locked(ctx);
+
+                for (i = 0; i < cnt; i++) {
+                    u8 free_space = (u8)(tail - head + WSGNF_RX_QUEUE_SIZE);
+
+                    if (free_space == 0) {
+                        shared->stats.rx_queue_full++;
+                        break;
+                    }
+                    shared->rx_queue[head & (WSGNF_RX_QUEUE_SIZE - 1u)] =
+                        (u8)((start + i) & WSGNF_ARRIVAL_SLOT_MASK);
+                    head++;
                 }
-                shared->rx_queue[head & (WSGNF_RX_QUEUE_SIZE - 1u)] =
-                    (u8)((start + i) & WSGNF_ARRIVAL_SLOT_MASK);
-                head++;
+                smp_store_release(&shared->rx_queue_head, head);
+            } else {
+                u32 max_in = clamp_t(u32, READ_ONCE(legacy_max_inflight), 1u, 2u);
+
+                for (i = 0; i < cnt; i++) {
+                    u32 depth = ctx->legacy_staging_head - ctx->legacy_staging_tail;
+
+                    if (depth >= jitter_cap) {
+                        ctx->legacy_staging_tail++;
+                        ctx->legacy_staging_drop++;
+                        depth--;
+                    }
+                    ctx->legacy_staging[ctx->legacy_staging_head &
+                                        (OPENWSGNF_LEGACY_STAGING_SIZE - 1u)] =
+                        (u8)((start + i) & WSGNF_ARRIVAL_SLOT_MASK);
+                    ctx->legacy_staging_head++;
+                    depth++;
+                    if (depth > ctx->legacy_staging_max)
+                        ctx->legacy_staging_max = depth;
+                }
+                openwsgnf_legacy_pump_rx_locked(ctx, max_in);
             }
-            smp_store_release(&shared->rx_queue_head, head);
         } else if (rc == 2) {
             shared->stats.rx_filter_drop++;
+        } else if (READ_ONCE(legacy_jitter_slots) > 0 &&
+                   ctx->legacy_staging_head != ctx->legacy_staging_tail) {
+            u32 max_in = clamp_t(u32, READ_ONCE(legacy_max_inflight), 1u, 2u);
+
+            openwsgnf_legacy_pump_rx_locked(ctx, max_in);
         }
         spin_unlock_irqrestore(&ctx->legacy_rx_lock, flags);
     } else if (magic == WSGNF_SHELLINFO_MAGIC && opcode == WSGNF_SHELLINFO_OPCODE &&
@@ -554,6 +626,15 @@ int openwsgnf_legacy_enable_locked(struct openwsgnf_ctx *ctx)
         return rc;
 
     openwsgnf_legacy_clear_shared(ctx->shared);
+    {
+        unsigned long flags;
+
+        spin_lock_irqsave(&ctx->legacy_rx_lock, flags);
+        openwsgnf_legacy_reset_staging_locked(ctx);
+        ctx->legacy_staging_max = 0;
+        ctx->legacy_staging_drop = 0;
+        spin_unlock_irqrestore(&ctx->legacy_rx_lock, flags);
+    }
 
     if (ctx->legacy_enable_refcnt == 0) {
         memset(&ctx->legacy_pt, 0, sizeof(ctx->legacy_pt));
@@ -695,6 +776,15 @@ int openwsgnf_legacy_tx_trigger(struct openwsgnf_ctx *ctx, u32 slot)
 
     if (dev->num_tx_queues > 0)
         netif_tx_wake_queue(netdev_get_tx_queue(dev, 0));
+
+    if (READ_ONCE(legacy_jitter_slots) > 0) {
+        unsigned long flags;
+        u32 max_in = clamp_t(u32, READ_ONCE(legacy_max_inflight), 1u, 2u);
+
+        spin_lock_irqsave(&ctx->legacy_rx_lock, flags);
+        openwsgnf_legacy_pump_rx_locked(ctx, max_in);
+        spin_unlock_irqrestore(&ctx->legacy_rx_lock, flags);
+    }
 
     return 0;
 }
