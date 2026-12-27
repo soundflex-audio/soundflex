@@ -232,7 +232,6 @@ impl BlockAdapter {
         while offset < frames {
             let chunk = (frames - offset).min(self.block_size);
 
-            // 1. Push `chunk` input frames into `in_fifo`.
             for ch in 0..self.channels {
                 ring_write(
                     &mut self.in_fifo[ch],
@@ -244,7 +243,6 @@ impl BlockAdapter {
             self.in_write = (self.in_write + chunk) % self.fifo_cap;
             self.in_len += chunk;
 
-            // 2. While a full plugin block is accumulated, run `render_block` and push to `out_fifo`.
             while self.in_len >= self.block_size {
                 for ch in 0..self.channels {
                     ring_read(
@@ -278,7 +276,6 @@ impl BlockAdapter {
                 self.out_len += self.block_size;
             }
 
-            // 3. Pop `chunk` output frames from `out_fifo` (invariant guarantees `out_len >= chunk`).
             debug_assert!(self.out_len >= chunk);
             for ch in 0..self.channels {
                 ring_read(

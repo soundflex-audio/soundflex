@@ -325,7 +325,6 @@ pub fn run_edge_bridge(cfg: &EdgeBridgeConfig) -> Result<(), String> {
             break;
         }
 
-        // 1. Drain all ready L3 -> Field downlink frames first (non-blocking, audio-prioritized).
         drain_udp_downlink(
             &mut udp,
             &mut l2,
@@ -340,7 +339,6 @@ pub fn run_edge_bridge(cfg: &EdgeBridgeConfig) -> Result<(), String> {
             &mut dn_ctrl,
         );
 
-        // 2. Drain ready Field L2 frames in a bounded batch (supports multi-box bursts).
         let mut master_tick_ts: Option<u32> = None;
         for _ in 0..16 {
             let now_us = start.elapsed().as_micros() as u64;
@@ -432,7 +430,6 @@ pub fn run_edge_bridge(cfg: &EdgeBridgeConfig) -> Result<(), String> {
                         continue;
                     }
 
-                    // Control / sync.beacon frame.
                     let beacon_opt = CommonHeader::decode(eth.payload)
                         .filter(|h| h.src_port == SVC_SYNC && h.opcode == OP_SYNC_BEACON)
                         .and_then(|_| SyncBeacon::decode_body(&eth.payload[HEADER_LEN..]));
@@ -458,7 +455,6 @@ pub fn run_edge_bridge(cfg: &EdgeBridgeConfig) -> Result<(), String> {
             }
         }
 
-        // If a Field Master Clock tick arrived, pull any fresh downlink frames first and emit.
         if let Some(ts) = master_tick_ts {
             if cfg.delay_ms > 0 {
                 drain_udp_downlink(
@@ -488,7 +484,6 @@ pub fn run_edge_bridge(cfg: &EdgeBridgeConfig) -> Result<(), String> {
             }
         });
 
-        // 3. Periodic housekeeping (1 ms) for keepalive, PLPMTUD, and partial slice flush.
         let now = Instant::now();
         if now.duration_since(last_hk) >= Duration::from_millis(1) {
             last_hk = now;
@@ -503,7 +498,6 @@ pub fn run_edge_bridge(cfg: &EdgeBridgeConfig) -> Result<(), String> {
             }
         }
 
-        // 4. 1-second telemetry report.
         if now.duration_since(last_report) >= Duration::from_secs(1) {
             let dt = now.duration_since(last_report).as_secs_f64();
             last_report = now;

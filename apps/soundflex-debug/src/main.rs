@@ -657,7 +657,7 @@ impl RxStreamMetrics {
     }
 }
 
-/// Stage 1 (`ctrl`) and Stage 2 (`rx-wav`) runner powered by unified `NodeCore`.
+/// Control-only (`ctrl`) and RX-capture (`rx-wav`) runner powered by `NodeCore`.
 ///
 /// Strictly ZERO `stream.audio` TX; only emits control/sync/discovery frames from `NodeCore`.
 fn run_node_rx_only(args: &CliArgs, capture_audio: bool) -> Result<(), String> {
@@ -687,9 +687,9 @@ fn run_node_rx_only(args: &CliArgs, capture_audio: bool) -> Result<(), String> {
     println!(
         "SoundFlex {} mode | ZERO audio TX | device={} | MAC={} | transport={} | iface={}",
         if capture_audio {
-            "RX-WAV (Stage 2)"
+            "RX-WAV"
         } else {
-            "CTRL (Stage 1)"
+            "CTRL"
         },
         device_desc,
         args.mac,
@@ -723,7 +723,6 @@ fn run_node_rx_only(args: &CliArgs, capture_audio: bool) -> Result<(), String> {
             }
         }
 
-        // Periodic NodeCore tick for sync.unicast / sync.beacon / activate_config transitions.
         let tick_us = t0.elapsed().as_micros() as u64;
         let mut tick_err: Option<String> = None;
         let tick_ev = core.tick(tick_us, |tx| {
@@ -804,7 +803,6 @@ fn run_node_rx_only(args: &CliArgs, capture_audio: bool) -> Result<(), String> {
         }
         let now_us = t0.elapsed().as_micros() as u64;
 
-        // Fast path: incoming stream.audio addressed to our MAC (Stage 2 RX-only)
         if capture_audio && eth.dst == args.mac {
             if let Some(pkt) = parse_audio_packet(eth.payload) {
                 let fpp = usize::from(pkt.header.fpp);

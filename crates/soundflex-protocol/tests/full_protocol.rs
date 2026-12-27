@@ -184,14 +184,12 @@ fn test_hw_rack(mac: Mac) -> HardwareProfile {
 }
 
 #[test]
-fn digigrid_d_wire_fixtures_match_fake_d_byte_for_byte() {
-    // 1. device.list_services
+fn digigrid_d_wire_fixtures_match_expected_bytes() {
     let mut buf = [0u8; 256];
     let n = encode_list_services(&HW_V2_SERVICES, &mut buf).unwrap();
     let expected_services = hex_to_vec("0000000007000000000001000200040009000a0010000000");
     assert_eq!(&buf[..n], expected_services.as_slice());
 
-    // 2. firmware.get_version (exact match with fake_d.py FIRMWARE)
     let fw = test_hw_compact(Mac::ZERO).firmware;
     assert!(fw.is_valid());
     assert_eq!(fw.model_id(), 13);
@@ -203,7 +201,6 @@ fn digigrid_d_wire_fixtures_match_fake_d_byte_for_byte() {
     assert_eq!(n, 54);
     assert_eq!(&buf[..n], expected_fw.as_slice());
 
-    // Non-zero version_b[2] validation & wire fallback
     assert!(fw.with_version_b([17, 31, 0, 0]).is_none());
     let mut broken_fw = fw;
     broken_fw.version_b = [17, 31, 0, 0];
@@ -212,7 +209,6 @@ fn digigrid_d_wire_fixtures_match_fake_d_byte_for_byte() {
     assert_eq!(n, 54);
     assert_ne!(buf[10], 0); // byte 2 guarded non-zero on wire
 
-    // 3. stream.get_caps (exact match with fake_d.py GET_CAPS)
     let n = encode_stream_caps(&StreamCapsProfile::hardware_compact(), 4, 4, &mut buf).unwrap();
     let expected_caps = hex_to_vec(
         "00000000000000000400040008002000080020001000f001020000004000b0040000040001000000\
@@ -221,7 +217,6 @@ fn digigrid_d_wire_fixtures_match_fake_d_byte_for_byte() {
     );
     assert_eq!(&buf[..n], expected_caps.as_slice());
 
-    // 4. svc16.op30
     let n = encode_svc16_op30_reply(&mut buf).unwrap();
     assert_eq!(&buf[..n], &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0]);
 }
