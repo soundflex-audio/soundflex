@@ -175,6 +175,19 @@ pub fn encode_sync_unicast_payload(t1: u32, out: &mut [u8]) -> Option<usize> {
 
 /// Encode a complete `sync.03` (`svc 9, op 0x03`) master timestamp reply payload (22B header + 28B body = 50B).
 pub fn encode_sync_03_payload(t1: u32, t2: u32, t3: u32, out: &mut [u8]) -> Option<usize> {
+    encode_sync_03_payload_with_cookie(t1, t2, t3, 0, 0, out)
+}
+
+/// Encode a complete `sync.03` (`svc 9, op 0x03`) master timestamp reply payload, echoing the
+/// 8-byte `(cookie_a, cookie_b)` from the slave's `sync.unicast` request header.
+pub fn encode_sync_03_payload_with_cookie(
+    t1: u32,
+    t2: u32,
+    t3: u32,
+    cookie_a: u32,
+    cookie_b: u32,
+    out: &mut [u8],
+) -> Option<usize> {
     let total = HEADER_LEN + SYNC_03_BODY_LEN;
     if out.len() < total {
         return None;
@@ -188,8 +201,8 @@ pub fn encode_sync_03_payload(t1: u32, t2: u32, t3: u32, out: &mut [u8]) -> Opti
         opcode: OP_SYNC_03,
         msg_class: 0x09, // no reply bit
         reserved: 0,
-        cookie_a: 0,
-        cookie_b: 0,
+        cookie_a,
+        cookie_b,
     };
     hdr.encode(&mut out[..HEADER_LEN])?;
     out[HEADER_LEN..HEADER_LEN + 4].copy_from_slice(&STATUS_OK.to_le_bytes());
@@ -244,6 +257,18 @@ pub fn decode_sync_03_body(body: &[u8]) -> Option<Sync03Body> {
         t2: u32::from_le_bytes([body[12], body[13], body[14], body[15]]),
         t3: u32::from_le_bytes([body[20], body[21], body[22], body[23]]),
     })
+}
+
+/// Decoded `sync.03` timing measurement captured on a Slave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncMeasurement {
+    pub t1: u32,
+    pub t2: u32,
+    pub t3: u32,
+    pub t4: u32,
+    pub rtt_samples: i32,
+    pub est_master_st: u32,
+    pub at_us: u64,
 }
 
 /// High-level clock/sync state transitions reported by [`ClockEngine`].
@@ -325,6 +350,7 @@ pub struct ClockEngine {
     observed_from_beacon: bool,
     master: Option<ClockId>,
     is_master: bool,
+    sticky_beacons_left: u8,
     sync_left: u8,
     sync_t1: Option<u32>,
     sync_next_us: u64,
@@ -332,6 +358,7 @@ pub struct ClockEngine {
     sync_used: [u32; SYNC_USED_SLOTS],
     sync_used_len: usize,
     sync_used_cursor: usize,
+    last_sync: Option<SyncMeasurement>,
     synced: bool,
     lock_reported: bool,
     master_lost_reported: bool,
@@ -360,6 +387,7 @@ impl ClockEngine {
             observed_from_beacon: false,
             master: None,
             is_master: false,
+            sticky_beacons_left: 0,
             sync_left: 0,
             sync_t1: None,
             sync_next_us: 0,
@@ -367,6 +395,7 @@ impl ClockEngine {
             sync_used: [0; SYNC_USED_SLOTS],
             sync_used_len: 0,
             sync_used_cursor: 0,
+            last_sync: None,
             synced: false,
             lock_reported: false,
             master_lost_reported: false,
@@ -405,6 +434,7 @@ impl ClockEngine {
         self.observed_from_beacon = false;
         self.master = None;
         self.is_master = false;
+        self.sticky_beacons_left = 0;
         self.sync_left = 0;
         self.sync_t1 = None;
         self.sync_next_us = now_us;
@@ -412,6 +442,7 @@ impl ClockEngine {
         self.sync_used = [0; SYNC_USED_SLOTS];
         self.sync_used_len = 0;
         self.sync_used_cursor = 0;
+        self.last_sync = None;
         self.synced = false;
         self.lock_reported = false;
         self.master_lost_reported = false;
@@ -446,6 +477,10 @@ impl ClockEngine {
         self.sync_left
     }
 
+    pub const fn last_sync_measurement(&self) -> Option<SyncMeasurement> {
+        self.last_sync
+    }
+
     pub const fn transition(&self) -> (u32, u32) {
         (self.trans_state, self.trans_value)
     }
@@ -461,6 +496,21 @@ impl ClockEngine {
             ref_us: now_us,
             ref_st: st,
         };
+    }
+
+    /// Synchronize the engine's software time anchor to the live hardware audio sample counter.
+    ///
+    /// Updates `local` unconditionally and also updates `master_anchor` while acting as Master so
+    /// software-reported `t2` / `clock.get_status` stay aligned with hardware-stamped `t3` / beacons.
+    pub fn sync_hardware_sample_time(&mut self, now_us: u64, st: u32) {
+        let anchor = TimeAnchor {
+            ref_us: now_us,
+            ref_st: st,
+        };
+        self.local = anchor;
+        if self.is_master {
+            self.master_anchor = Some(anchor);
+        }
     }
 
     #[cfg_attr(feature = "inline-hotpath", inline(always))]
@@ -588,6 +638,7 @@ impl ClockEngine {
         self.sync_left = DEFAULT_SYNC_EXCHANGES;
         self.sync_t1 = None;
         self.sync_next_us = now_us;
+        self.last_sync = None;
         self.synced = false;
         self.lock_reported = false;
         self.clear_sync_used();
@@ -604,9 +655,11 @@ impl ClockEngine {
                 ref_st: st,
             });
             self.is_master = true;
+            self.sticky_beacons_left = 2;
             self.switch_at_us = None;
             self.sync_left = 0;
             self.sync_t1 = None;
+            self.last_sync = None;
             self.synced = true;
             self.master_lost_reported = false;
             self.trans_state = 0;
@@ -626,6 +679,7 @@ impl ClockEngine {
     fn stand_down(&mut self) -> bool {
         if self.is_master {
             self.is_master = false;
+            self.sticky_beacons_left = 0;
             self.switch_at_us = None;
             self.trans_state = 0;
             self.trans_value = 1;
@@ -706,6 +760,10 @@ impl ClockEngine {
     }
 
     /// Handle `clock.set_master` (`svc 2, op 0x20`). Returns `(status_code, event)`.
+    ///
+    /// While acting as clock master, both `set_master(self)` and `set_master(other)` schedule a
+    /// `trans_state = 2 -> 1` transition and stay master (returning `STATUS_OK` while transitioning
+    /// and `STATUS_BUSY` once `trans_state == 1`); actual demotion happens on `announce_master(other)`.
     pub fn handle_set_master(
         &mut self,
         now_us: u64,
@@ -713,8 +771,8 @@ impl ClockEngine {
         cmd: ClockMasterCommand,
         allow_master: bool,
     ) -> (u32, Option<ClockEvent>) {
-        if cmd.clock_id.mac == self_mac {
-            if !allow_master || !self.is_master {
+        if self.is_master {
+            if !allow_master && cmd.clock_id.mac == self_mac {
                 return (STATUS_REFUSED, Some(ClockEvent::MasterRefused));
             }
             return match self.trans_state {
@@ -726,25 +784,22 @@ impl ClockEngine {
                 }
             };
         }
-        let was_master = self.stand_down();
+        if cmd.clock_id.mac == self_mac {
+            return (STATUS_REFUSED, Some(ClockEvent::MasterRefused));
+        }
         if self.master.map(|m| m.mac) == Some(cmd.clock_id.mac)
             && (cmd.sample_rate == 0 || cmd.sample_rate == self.sample_rate)
         {
             return (STATUS_BUSY, None);
         }
         self.follow(now_us, cmd.clock_id, cmd.sample_rate);
-        let ev = if was_master {
-            ClockEvent::StoodDown {
-                new_master: cmd.clock_id,
-                sample_rate: self.sample_rate,
-            }
-        } else {
-            ClockEvent::MasterAnnounced {
+        (
+            STATUS_OK,
+            Some(ClockEvent::MasterAnnounced {
                 master: cmd.clock_id,
                 sample_rate: self.sample_rate,
-            }
-        };
-        (STATUS_OK, Some(ev))
+            }),
+        )
     }
 
     /// Build `clock.get_status` reply fields.
@@ -864,6 +919,15 @@ impl ClockEngine {
         let d23 = body.t3.wrapping_sub(body.t2) as i32;
         let rtt = d14.wrapping_sub(d23);
         let est_master = body.t3.wrapping_add((rtt >> 1) as u32);
+        self.last_sync = Some(SyncMeasurement {
+            t1: body.t1,
+            t2: body.t2,
+            t3: body.t3,
+            t4,
+            rtt_samples: rtt,
+            est_master_st: est_master,
+            at_us: now_us,
+        });
         self.master_anchor = Some(TimeAnchor {
             ref_us: now_us,
             ref_st: est_master,
@@ -917,6 +981,17 @@ impl ClockEngine {
         running_token: u32,
         has_pending_config: bool,
     ) -> Option<SyncBeacon> {
+        let pending = has_pending_config.then_some((0, self.trans_value));
+        self.tick_master_with_activation(now_us, running_token, pending)
+    }
+
+    /// Periodic master tick with optional pending `(next_token, activation_at)` for beacon words 8–9.
+    pub fn tick_master_with_activation(
+        &mut self,
+        now_us: u64,
+        running_token: u32,
+        pending_activation: Option<(u32, u32)>,
+    ) -> Option<SyncBeacon> {
         if !self.is_master {
             return None;
         }
@@ -927,7 +1002,7 @@ impl ClockEngine {
                 self.trans_value = 1;
             }
         }
-        if self.trans_state == 5 && !has_pending_config {
+        if self.trans_state == 5 && pending_activation.is_none() {
             self.trans_state = 0;
             self.trans_value = 1;
         }
@@ -937,10 +1012,23 @@ impl ClockEngine {
                 .saturating_add(DEFAULT_BEACON_INTERVAL_US);
             let floor = now_us.saturating_sub(DEFAULT_BEACON_INTERVAL_US);
             self.next_beacon_us = next.max(floor);
+            let sticky = if self.sticky_beacons_left > 0 {
+                self.sticky_beacons_left -= 1;
+                1
+            } else {
+                0
+            };
+            let (next_token, activation_at) = match pending_activation {
+                Some((tok, at)) if tok != 0 => (tok, at),
+                _ => (0, 1),
+            };
             return Some(SyncBeacon {
                 sample_time: self.now_st(now_us),
                 sample_rate: self.sample_rate,
+                sticky,
                 config_token: running_token,
+                next_token,
+                activation_at,
                 transition_state: self.trans_state,
                 transition_value: self.trans_value,
             });

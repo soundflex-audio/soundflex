@@ -268,6 +268,7 @@ mod tests {
                 config_token: 0x240d_9784,
                 transition_state: 0,
                 transition_value: 0,
+                ..SyncBeacon::default()
             },
             &mut beacon_sg,
         )

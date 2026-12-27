@@ -2029,6 +2029,7 @@ fn build_beacon_eth(src: Mac, sample_time: u32, sample_rate: u32, token: u32) ->
         config_token: token,
         transition_state: 0,
         transition_value: 1,
+        ..SyncBeacon::default()
     };
     let mut payload = [0u8; 128];
     let plen = encode_sync_beacon_payload(&beacon, &mut payload).unwrap();

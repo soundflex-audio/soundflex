@@ -1111,9 +1111,30 @@ pub fn encode_rx_status_reply(
 pub struct SyncBeacon {
     pub sample_time: u32,
     pub sample_rate: u32,
+    /// Word 5 (`offset 20..24`): `1` on the first two beacons after taking over clock master, `0` otherwise.
+    pub sticky: u32,
     pub config_token: u32,
+    /// Word 8 (`offset 32..36`): pending stream configuration token scheduled for activation (`0` when idle).
+    pub next_token: u32,
+    /// Word 9 (`offset 36..40`): scheduled activation `sample_time` (`1` when idle).
+    pub activation_at: u32,
     pub transition_state: u32,
     pub transition_value: u32,
+}
+
+impl Default for SyncBeacon {
+    fn default() -> Self {
+        Self {
+            sample_time: 0,
+            sample_rate: 0,
+            sticky: 0,
+            config_token: 0,
+            next_token: 0,
+            activation_at: 1,
+            transition_state: 0,
+            transition_value: 1,
+        }
+    }
 }
 
 impl SyncBeacon {
@@ -1125,7 +1146,10 @@ impl SyncBeacon {
         Some(Self {
             sample_time: u32::from_le_bytes([body[0], body[1], body[2], body[3]]),
             sample_rate: u32::from_le_bytes([body[16], body[17], body[18], body[19]]),
+            sticky: u32::from_le_bytes([body[20], body[21], body[22], body[23]]),
             config_token: u32::from_le_bytes([body[28], body[29], body[30], body[31]]),
+            next_token: u32::from_le_bytes([body[32], body[33], body[34], body[35]]),
+            activation_at: u32::from_le_bytes([body[36], body[37], body[38], body[39]]),
             transition_state: u32::from_le_bytes([body[40], body[41], body[42], body[43]]),
             transition_value: u32::from_le_bytes([body[44], body[45], body[46], body[47]]),
         })
@@ -1139,8 +1163,15 @@ impl SyncBeacon {
         out[0..48].fill(0);
         out[0..4].copy_from_slice(&self.sample_time.to_le_bytes());
         out[16..20].copy_from_slice(&self.sample_rate.to_le_bytes());
+        out[20..24].copy_from_slice(&self.sticky.to_le_bytes());
         out[28..32].copy_from_slice(&self.config_token.to_le_bytes());
-        out[36..40].copy_from_slice(&1u32.to_le_bytes()); // field_36 = 1
+        out[32..36].copy_from_slice(&self.next_token.to_le_bytes());
+        let act_at = if self.next_token == 0 && self.activation_at == 0 {
+            1
+        } else {
+            self.activation_at
+        };
+        out[36..40].copy_from_slice(&act_at.to_le_bytes());
         out[40..44].copy_from_slice(&self.transition_state.to_le_bytes());
         out[44..48].copy_from_slice(&self.transition_value.to_le_bytes());
         Some(48)

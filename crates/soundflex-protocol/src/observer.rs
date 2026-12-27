@@ -464,6 +464,7 @@ mod tests {
             config_token: 1,
             transition_state: 0,
             transition_value: 0,
+            ..SyncBeacon::default()
         }
         .encode_body(&mut b_body)
         .unwrap();

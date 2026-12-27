@@ -8,8 +8,8 @@
 
 use crate::clock::{
     decode_clock_master_cmd, decode_sync_03_body, encode_clock_status_reply_ex,
-    encode_sync_03_payload, encode_sync_beacon_payload, encode_sync_unicast_payload, samples_to_us,
-    scale_lead_samples, signed_samples_to_us, ClockEngine, ClockEvent, ClockId,
+    encode_sync_03_payload_with_cookie, encode_sync_beacon_payload, encode_sync_unicast_payload,
+    samples_to_us, scale_lead_samples, signed_samples_to_us, ClockEngine, ClockEvent, ClockId,
     DEFAULT_ACTIVATE_LEAD_48K, DEFAULT_CLOCK_SWITCH_LEAD_48K, DEFAULT_SLAVE_START_LEAD_48K,
     DEFAULT_SYNC_INTERVAL_US,
 };
@@ -733,6 +733,9 @@ impl NodeCore {
             if now_us >= start_us {
                 self.running = tok;
                 self.pending = None;
+                if self.activation.map(|(t, _)| t) != Some(tok) {
+                    self.set_activation(tok, self.clock.now_st(now_us));
+                }
                 became = Some(tok);
             }
         }
@@ -777,9 +780,13 @@ impl NodeCore {
         let became_running = self.advance_running_token(now_us);
 
         if self.clock.is_master() {
+            let pending_act = match (self.pending, self.activation) {
+                (Some((ptok, _)), Some((atok, at))) if ptok == atok => Some((atok, at)),
+                _ => None,
+            };
             if let Some(beacon) =
                 self.clock
-                    .tick_master(now_us, self.running, self.pending.is_some())
+                    .tick_master_with_activation(now_us, self.running, pending_act)
             {
                 if let Some(len) = encode_sync_beacon_payload(&beacon, &mut self.reply_buf) {
                     emit(TxFrame {
@@ -916,27 +923,67 @@ impl NodeCore {
                 OP_SYNC_BEACON => {
                     if let Some(beacon) = crate::control::SyncBeacon::decode_body(body) {
                         if self.clock.on_sync_beacon(now_us, frame.src, &beacon) {
-                            if beacon.transition_state == 2 {
+                            let beacon_act = if beacon.next_token != 0
+                                && beacon.next_token == self.token
+                                && beacon.activation_at != 1
+                            {
+                                Some((beacon.next_token, beacon.activation_at))
+                            } else if beacon.transition_state == 5 {
+                                self.pending
+                                    .map(|(ptok, _)| (ptok, beacon.transition_value))
+                            } else {
+                                None
+                            };
+
+                            if let Some((ptok, at)) = beacon_act {
+                                if self.running != ptok && self.activated != ptok {
+                                    let dt_samples = at.wrapping_sub(beacon.sample_time) as i32;
+                                    let dt_us = signed_samples_to_us(
+                                        dt_samples,
+                                        self.clock.sample_rate(),
+                                    );
+                                    let start_us = if dt_us >= 0 {
+                                        now_us.saturating_add(dt_us as u64)
+                                    } else {
+                                        now_us.saturating_sub(dt_us.unsigned_abs())
+                                    };
+                                    if self.activation != Some((ptok, at)) {
+                                        self.set_activation(ptok, at);
+                                    }
+                                    self.pending = Some((ptok, start_us));
+                                }
+                            } else if beacon.transition_state == 2 {
                                 self.net_start =
                                     Some((beacon.config_token, beacon.transition_value));
-                            } else if beacon.transition_state == 5 {
-                                if let Some((ptok, _)) = self.pending {
-                                    if self.activated != ptok {
-                                        let at = beacon.transition_value;
-                                        let dt_samples = at.wrapping_sub(beacon.sample_time) as i32;
-                                        let dt_us = signed_samples_to_us(
-                                            dt_samples,
-                                            self.clock.sample_rate(),
+                            } else if self.token != 0
+                                && self.token != self.running
+                                && beacon.config_token == self.token
+                                && self.activation.map(|(t, _)| t) != Some(self.token)
+                            {
+                                // Master already switched to our pending token; catch up immediately.
+                                self.pending = None;
+                            } else if self.token != 0
+                                && self.token != self.running
+                                && beacon.config_token != 0
+                                && beacon.config_token != self.token
+                                && beacon.next_token == 0
+                            {
+                                // Master is still running the previous token and has not armed our
+                                // token yet: defer fallback timer so we wait for its activation_at.
+                                if let (NodeProfile::HardwareIo(hw), Some((ptok, _))) =
+                                    (&self.profile, self.pending)
+                                {
+                                    if ptok == self.token
+                                        && self.activated != ptok
+                                        && self.activation.map(|(t, _)| t) != Some(ptok)
+                                    {
+                                        let rate = self.clock.sample_rate();
+                                        let lead = scale_lead_samples(
+                                            hw.slave_start_lead_48k,
+                                            rate,
                                         );
-                                        let start_us = if dt_us >= 0 {
-                                            now_us.saturating_add(dt_us as u64)
-                                        } else {
-                                            now_us.saturating_sub(dt_us.unsigned_abs())
-                                        };
-                                        if self.activation != Some((ptok, at)) {
-                                            self.set_activation(ptok, at);
-                                        }
-                                        self.pending = Some((ptok, start_us));
+                                        let dt_us = samples_to_us(lead, rate);
+                                        self.pending = Some((ptok, now_us.saturating_add(dt_us)));
                                     }
                                 }
                             }
@@ -959,8 +1006,14 @@ impl NodeCore {
                 {
                     let t1 = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
                     if let Some((rt1, t2, t3)) = self.clock.on_sync_unicast(now_us, frame.src, t1) {
-                        if let Some(len) = encode_sync_03_payload(rt1, t2, t3, &mut self.reply_buf)
-                        {
+                        if let Some(len) = encode_sync_03_payload_with_cookie(
+                            rt1,
+                            t2,
+                            t3,
+                            hdr.cookie_a,
+                            hdr.cookie_b,
+                            &mut self.reply_buf,
+                        ) {
                             emit(TxFrame {
                                 dst: frame.src,
                                 vlan_tci: None,
@@ -1089,8 +1142,8 @@ impl NodeCore {
             }
             (SVC_DEV, OP_DEV_CLAIM) => {
                 if let Some(cur) = self.owner {
-                    // HardwareIo returns 0x17 for ANY claim while owned (even from same controller);
-                    // SoftwareDriver preserves Stage 1 idempotent same-controller claim.
+                    // HardwareIo returns 0x17 for any claim while owned (even from the same controller);
+                    // SoftwareDriver treats repeated claims from the current owner as idempotent.
                     if self.profile.is_hardware_io() || cur != frame.src {
                         self.emit_simple_reply(
                             frame.src,
@@ -1412,7 +1465,6 @@ impl NodeCore {
                                 let at = align_up_512(mst.wrapping_add(lead));
                                 let dt_us = samples_to_us(at.wrapping_sub(mst), rate);
                                 self.pending = Some((self.token, now_us.saturating_add(dt_us)));
-                                self.set_activation(self.token, at);
                             }
                         } else {
                             self.running = self.token;

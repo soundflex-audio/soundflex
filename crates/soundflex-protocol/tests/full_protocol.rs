@@ -622,6 +622,7 @@ fn full_digigrid_d_attach_slave_sync_and_routing_sequence() {
             config_token: 0,
             transition_state: 0,
             transition_value: 1,
+            ..SyncBeacon::default()
         },
         &mut bbuf,
     )
@@ -648,6 +649,7 @@ fn full_digigrid_d_attach_slave_sync_and_routing_sequence() {
             config_token: 0,
             transition_state: 0,
             transition_value: 1,
+            ..SyncBeacon::default()
         },
         &mut bbuf,
     )
@@ -964,6 +966,7 @@ fn clock_master_promotion_beacons_activate_sync_answer_stand_down_and_failover()
             config_token: 0,
             transition_state: 0,
             transition_value: 1,
+            ..SyncBeacon::default()
         },
         &mut bbuf,
     )
@@ -1722,4 +1725,283 @@ fn frame_transport_drives_node_core_cleanly() {
     assert_eq!(reply_eth.src, dev_mac);
     assert_eq!(reply_eth.dst, ctrl_mac);
     assert_eq!(&reply_eth.payload[34..43], b"DigiGridD");
+}
+
+#[test]
+fn multi_io_clock_handover_sticky_w8_w9_and_sync03_cookie() {
+    let dev_mac = Mac::parse_str("00:1c:d1:fd:00:06").unwrap();
+    let other_mac = Mac::parse_str("00:1c:d1:01:28:b2").unwrap();
+    let ctrl_mac = Mac::parse_str("58:47:ca:7e:b9:9b").unwrap();
+    let sgs_mac = Mac::parse_str("02:00:00:00:00:03").unwrap();
+    let host_mac = Mac::parse_str("02:00:00:00:00:04").unwrap();
+
+    let mut hw = test_hw_compact(dev_mac);
+    hw.dedup_window_us = 0;
+    let mut node = NodeCore::new(NodeProfile::HardwareIo(hw), 0);
+
+    // 1. Promotion: sticky=1 on first two beacons (0 thereafter), idle transition (0, 1).
+    let ann_self = make_ctrl_req(
+        SVC_CLOCK,
+        SVC_VER_CLOCK,
+        OP_CLOCK_ANNOUNCE_MASTER,
+        0x02,
+        1,
+        2,
+        &clock_master_body(dev_mac, 1, 2, 48_000, 1),
+    );
+    let mut status = 0xFFFF_FFFFu32;
+    node.handle_frame(
+        &EthFrame {
+            src: ctrl_mac,
+            dst: dev_mac,
+            vlan_tci: None,
+            payload: &ann_self,
+        },
+        100_000,
+        |tx| status = u32::from_le_bytes(tx.payload[HEADER_LEN..HEADER_LEN + 4].try_into().unwrap()),
+    );
+    assert_eq!(status, STATUS_OK);
+    assert!(node.is_clock_master());
+
+    let mut beacons = Vec::new();
+    for i in 0..3u64 {
+        node.tick(100_000 + i * 100_000, |tx| {
+            beacons.push(SyncBeacon::decode_body(&tx.payload[HEADER_LEN..]).unwrap());
+        });
+    }
+    assert_eq!(beacons.len(), 3);
+    assert_eq!((beacons[0].sticky, beacons[1].sticky, beacons[2].sticky), (1, 1, 0));
+    assert_eq!((beacons[0].transition_state, beacons[0].transition_value), (0, 1));
+    assert_eq!((beacons[0].next_token, beacons[0].activation_at), (0, 1));
+
+    // 2. sync.03 echoes (cookie_a, cookie_b) from sync.unicast.
+    let mut ubuf = [0u8; 64];
+    let uhdr = CommonHeader {
+        proto_version: PROTO_VERSION,
+        context_id: 3,
+        service_version: SVC_VER_SYNC,
+        src_port: SVC_SYNC,
+        dst_port: SVC_SYNC,
+        opcode: OP_SYNC_UNICAST,
+        msg_class: 0x09,
+        reserved: 0,
+        cookie_a: 0xCAFE_BABE,
+        cookie_b: 0x1234_5678,
+    };
+    uhdr.encode(&mut ubuf[..HEADER_LEN]).unwrap();
+    ubuf[HEADER_LEN..HEADER_LEN + 4].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+    let mut sync_rep = Vec::new();
+    node.handle_frame(
+        &EthFrame {
+            src: other_mac,
+            dst: dev_mac,
+            vlan_tci: None,
+            payload: &ubuf[..HEADER_LEN + 20],
+        },
+        320_000,
+        |tx| sync_rep.push(tx.payload.to_vec()),
+    );
+    assert_eq!(sync_rep.len(), 1);
+    let r_hdr = CommonHeader::decode(&sync_rep[0]).unwrap();
+    assert_eq!(r_hdr.opcode, OP_SYNC_03);
+    assert_eq!(r_hdr.cookie_a, 0xCAFE_BABE);
+    assert_eq!(r_hdr.cookie_b, 0x1234_5678);
+
+    // 3. stream.activate_config advertises w8/w9 and clears them after activation.
+    let new_tok = 0xBEEF_A122u32;
+    let mut act_body = [0u8; 6];
+    act_body[0..4].copy_from_slice(&new_tok.to_le_bytes());
+    let act_req = make_ctrl_req(
+        SVC_STREAM,
+        SVC_VER_STREAM,
+        OP_STREAM_ACTIVATE_CONFIG,
+        0,
+        1,
+        2,
+        &act_body,
+    );
+    let mut act_at = 0u32;
+    node.handle_frame(
+        &EthFrame {
+            src: ctrl_mac,
+            dst: dev_mac,
+            vlan_tci: None,
+            payload: &act_req,
+        },
+        350_000,
+        |tx| {
+            status = u32::from_le_bytes(tx.payload[HEADER_LEN..HEADER_LEN + 4].try_into().unwrap());
+            act_at = u32::from_le_bytes(tx.payload[HEADER_LEN + 4..HEADER_LEN + 8].try_into().unwrap());
+        },
+    );
+    assert_eq!(status, STATUS_OK);
+    let mut act_beacon = None;
+    node.tick(400_000, |tx| {
+        act_beacon = SyncBeacon::decode_body(&tx.payload[HEADER_LEN..]);
+    });
+    let ab = act_beacon.expect("master emits beacon while activation pending");
+    assert_eq!(ab.config_token, 0);
+    assert_eq!(ab.next_token, new_tok);
+    assert_eq!(ab.activation_at, act_at);
+    assert_eq!(ab.transition_state, 5);
+    assert_eq!(ab.transition_value, act_at);
+
+    let mut post_beacon = None;
+    node.tick(700_000, |tx| {
+        post_beacon = SyncBeacon::decode_body(&tx.payload[HEADER_LEN..]);
+    });
+    let pb = post_beacon.expect("post-activation beacon");
+    assert_eq!(pb.config_token, new_tok);
+    assert_eq!(pb.next_token, 0);
+    assert_eq!(pb.activation_at, 1);
+    assert_eq!((pb.transition_state, pb.transition_value), (0, 1));
+
+    // 4. Master handover: set_master(other) transitions 2 -> 1 while staying master;
+    //    announce_master(other) stands down.
+    let sm_other = make_ctrl_req(
+        SVC_CLOCK,
+        SVC_VER_CLOCK,
+        OP_CLOCK_SET_MASTER,
+        0x02,
+        1,
+        2,
+        &clock_master_body(other_mac, 1, 4, 0, 0),
+    );
+    let ev = node.handle_frame(
+        &EthFrame {
+            src: ctrl_mac,
+            dst: dev_mac,
+            vlan_tci: None,
+            payload: &sm_other,
+        },
+        750_000,
+        |tx| status = u32::from_le_bytes(tx.payload[HEADER_LEN..HEADER_LEN + 4].try_into().unwrap()),
+    );
+    assert_eq!(status, STATUS_OK);
+    assert_eq!(ev, None);
+    assert!(node.is_clock_master(), "must remain master until announce_master(other)");
+    assert_eq!(node.clock().transition().0, 2);
+
+    let mut ho_beacon = None;
+    node.tick(800_000, |tx| {
+        ho_beacon = SyncBeacon::decode_body(&tx.payload[HEADER_LEN..]);
+    });
+    assert_eq!(ho_beacon.unwrap().transition_state, 2);
+    node.handle_frame(
+        &EthFrame {
+            src: ctrl_mac,
+            dst: dev_mac,
+            vlan_tci: None,
+            payload: &sm_other,
+        },
+        810_000,
+        |tx| status = u32::from_le_bytes(tx.payload[HEADER_LEN..HEADER_LEN + 4].try_into().unwrap()),
+    );
+    assert_eq!(status, STATUS_OK);
+    assert!(node.is_clock_master());
+
+    node.tick(1_100_000, |_| {});
+    assert_eq!(node.clock().transition(), (1, 1));
+    node.handle_frame(
+        &EthFrame {
+            src: ctrl_mac,
+            dst: dev_mac,
+            vlan_tci: None,
+            payload: &sm_other,
+        },
+        1_110_000,
+        |tx| status = u32::from_le_bytes(tx.payload[HEADER_LEN..HEADER_LEN + 4].try_into().unwrap()),
+    );
+    assert_eq!(status, STATUS_BUSY);
+    assert!(node.is_clock_master());
+
+    let ann_other = make_ctrl_req(
+        SVC_CLOCK,
+        SVC_VER_CLOCK,
+        OP_CLOCK_ANNOUNCE_MASTER,
+        0x02,
+        1,
+        2,
+        &clock_master_body(other_mac, 1, 3, 48_000, 0),
+    );
+    let ev = node.handle_frame(
+        &EthFrame {
+            src: ctrl_mac,
+            dst: dev_mac,
+            vlan_tci: None,
+            payload: &ann_other,
+        },
+        1_120_000,
+        |tx| status = u32::from_le_bytes(tx.payload[HEADER_LEN..HEADER_LEN + 4].try_into().unwrap()),
+    );
+    assert_eq!(status, STATUS_OK);
+    assert!(matches!(ev, Some(NodeEvent::Clock(ClockEvent::StoodDown { .. }))));
+    assert!(!node.is_clock_master());
+
+    // 5. Slave activation follows master beacon w8/w9 rather than activating on old-token beacons.
+    let tok2 = 0x30A0_163Fu32;
+    let sc = build_hw_set_config(tok2, 48_000, other_mac, sgs_mac, host_mac);
+    let sc_req = make_ctrl_req(SVC_STREAM, SVC_VER_STREAM, OP_STREAM_SET_CONFIG, 0, 1, 2, &sc);
+    node.handle_frame(
+        &EthFrame {
+            src: ctrl_mac,
+            dst: dev_mac,
+            vlan_tci: None,
+            payload: &sc_req,
+        },
+        1_200_000,
+        |_| {},
+    );
+    assert_ne!(node.activation().map(|(t, _)| t), Some(tok2));
+
+    let mut bbuf = [0u8; 96];
+    let blen = encode_sync_beacon_payload(
+        &SyncBeacon {
+            sample_time: 100_000,
+            sample_rate: 48_000,
+            config_token: new_tok,
+            ..SyncBeacon::default()
+        },
+        &mut bbuf,
+    )
+    .unwrap();
+    node.handle_frame(
+        &EthFrame {
+            src: other_mac,
+            dst: Mac::BROADCAST,
+            vlan_tci: None,
+            payload: &bbuf[..blen],
+        },
+        1_300_000,
+        |_| {},
+    );
+    assert_ne!(node.running_token(), tok2);
+    assert_ne!(node.activation().map(|(t, _)| t), Some(tok2));
+
+    let exact_at = 120_832u32;
+    let blen = encode_sync_beacon_payload(
+        &SyncBeacon {
+            sample_time: 110_000,
+            sample_rate: 48_000,
+            config_token: new_tok,
+            next_token: tok2,
+            activation_at: exact_at,
+            transition_state: 5,
+            transition_value: exact_at,
+            ..SyncBeacon::default()
+        },
+        &mut bbuf,
+    )
+    .unwrap();
+    node.handle_frame(
+        &EthFrame {
+            src: other_mac,
+            dst: Mac::BROADCAST,
+            vlan_tci: None,
+            payload: &bbuf[..blen],
+        },
+        1_400_000,
+        |_| {},
+    );
+    assert_eq!(node.activation(), Some((tok2, exact_at)));
 }
