@@ -61,3 +61,7 @@ version = "0.1.0"
 dependencies = [
  "soundflex-protocol",
 ]
+
+[[package]]
+name = "soundflex-vst3"
+version = "0.1.0"

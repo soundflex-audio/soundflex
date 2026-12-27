@@ -1,0 +1,8 @@
+[package]
+name = "soundflex-vst3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimal pure-Rust Windows VST3 host (Steinberg COM ABI, planar f32 BlockAdapter, IBStream presets, Win32 HWND editor)."
+
+[dependencies]

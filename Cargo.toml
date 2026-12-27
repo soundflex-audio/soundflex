@@ -8,6 +8,7 @@ members = [
     "crates/soundflex-transport-linux-wsgnf",
     "crates/soundflex-transport-vsgudp",
     "crates/soundflex-runtime",
+    "crates/soundflex-vst3",
     "apps/soundflex-debug",
 ]
 

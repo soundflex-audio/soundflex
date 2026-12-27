@@ -11,6 +11,7 @@ Open-source Rust implementation of the Waves SoundGrid Layer-2 audio protocol (`
 - `crates/soundflex-transport-linux-wsgnf`: Linux `/dev/wsgnf` transport (supports `openwsgnf.ko` fast path and legacy `/dev/wsgnf`).
 - `crates/soundflex-transport-vsgudp`: Cross-platform (Windows, Linux, and `no_std` wire/reassembly/playout) SoundGrid-over-UDP (`SG-UDP v1`) Layer-3 transport with PLPMTUD, channel-aligned slicing, and Master-Clock-paced `FixedDelayPlayoutRing`.
 - `crates/soundflex-runtime`: Cross-platform transport selection, datapath loop, passive capture, and audio buffering.
+- `crates/soundflex-vst3`: Zero-dependency pure-Rust Windows VST3 host (Steinberg COM ABI, planar `f32` `BlockAdapter`, `IBStream` presets, Win32 `HWND` editor).
 - `apps/soundflex-debug`: Diagnostic, loopback, tone, and edge-bridge CLI (`list-ifaces`, `passive`, `meter`, `ctrl`, `rx-wav`, `loopback`, `tone`, `edge-bridge`).
 - `linux/openwsgnf`: Out-of-tree Linux kernel module for `/dev/wsgnf`.
 - `linux/vwsgnf`: Pure userspace `LD_PRELOAD` virtual `/dev/wsgnf` shared library (`libvwsgnf.so`) for running stock `AG_NSServer` without a kernel module (supports native L2 `AF_PACKET` and built-in L3 `SG-UDP v1`).
