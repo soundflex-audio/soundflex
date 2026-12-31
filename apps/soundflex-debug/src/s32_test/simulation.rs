@@ -1,0 +1,234 @@
+//! In-memory protocol peer plus a synthetic, packet-delayed analog return.
+//! No adapters, sockets or audio devices are opened by this path.
+use super::*;
+use soundflex_devices::dspro::DsProStageGrid;
+use soundflex_protocol::node::NodeCore;
+use std::collections::VecDeque;
+
+const DUT: Mac = Mac([2, 0x53, 0x11, 0x22, 0x33, 0x44]);
+struct Peer {
+    node: NodeCore,
+    pending: VecDeque<Vec<u8>>,
+    time: u64,
+    st: u32,
+    echo: Vec<u8>,
+    fpp: u16,
+}
+impl Peer {
+    fn new(fpp: u16) -> Self {
+        Self {
+            node: NodeCore::simulate(&DsProStageGrid::sg4000(DUT), 0),
+            pending: VecDeque::new(),
+            time: 0,
+            st: u32::MAX - 1599,
+            echo: vec![],
+            fpp,
+        }
+    }
+}
+impl Wire for Peer {
+    fn send(&mut self, b: &[u8]) -> Result<(), String> {
+        let f = parse_eth_frame(b).ok_or("invalid outbound Ethernet frame")?;
+        if let Some(pkt) = parse_audio_packet(f.payload) {
+            if pkt.header.config_token != self.node.running_token()
+                || pkt.header.sample_time != self.st.wrapping_sub(u32::from(self.fpp))
+            {
+                return Err("inconsistent audio timestamp or token".into());
+            }
+            self.echo = f.payload.to_vec();
+            return Ok(());
+        }
+        self.time += 2000;
+        self.node.handle_frame(&f, self.time, |r| {
+            let mut reply = vec![0; MAX_ETH_FRAME_LEN];
+            let n = r.encode_eth(DUT, &mut reply).unwrap();
+            reply.truncate(n);
+            self.pending.push_back(reply);
+        });
+        Ok(())
+    }
+    fn recv(&mut self, b: &mut [u8]) -> Result<Option<usize>, String> {
+        if let Some(reply) = self.pending.pop_front() {
+            b[..reply.len()].copy_from_slice(&reply);
+            return Ok(Some(reply.len()));
+        }
+        self.time += 5000;
+        self.node.tick(self.time, |_| {});
+        let Some(cfg) = self.node.active_config() else {
+            return Ok(None);
+        };
+        if self.node.running_token() != cfg.token
+            || !self.node.is_clock_master()
+            || cfg.tx_count == 0
+        {
+            return Ok(None);
+        }
+        let tx = &cfg.tx_streams()[0];
+        let rx = cfg.rx_streams().first().ok_or("no RX")?;
+        if tx.dst_mac != HOST
+            || rx.src_mac != HOST
+            || tx.channels() != [0, 1]
+            || rx.map().len() != 2
+            || tx.fpp != self.fpp
+            || rx.fpp != self.fpp
+        {
+            return Err("wrong simulated routes".into());
+        }
+        if self.echo.is_empty() {
+            let zero = [0f32; 32];
+            self.echo.resize(320, 0);
+            let n = encode_audio_packet(
+                &AudioPacketHeader {
+                    config_token: cfg.token,
+                    sample_time: self.st,
+                    fpp: self.fpp,
+                    stream_id: 0,
+                },
+                &[&zero, &zero],
+                &mut self.echo,
+            )
+            .unwrap();
+            self.echo.truncate(n);
+        }
+        self.echo[26..30].copy_from_slice(&self.st.to_le_bytes());
+        self.st = self.st.wrapping_add(u32::from(self.fpp));
+        Ok(encode_eth_frame(DUT, HOST, None, &self.echo, b))
+    }
+}
+pub(super) fn run() -> Result<(), String> {
+    for fpp in [8, 16, 32] {
+        let mut peer = Peer::new(fpp);
+        let mut p = Params {
+            target: DUT,
+            fpp,
+            tone: true,
+            seconds: 1,
+            ..Params::default()
+        };
+        session(&mut peer, &mut p, &AtomicBool::new(false), 0x1a2b3c4d, true)?;
+        if peer.node.owner().is_some()
+            || peer
+                .node
+                .active_config()
+                .is_none_or(|cfg| cfg.tx_count != 0 || cfg.rx_count != 0)
+        {
+            return Err("simulated cleanup failed".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Fault {
+        peer: Peer,
+        drop_reply: Option<(u16, u8)>,
+        silent: bool,
+        ambiguous: bool,
+    }
+    impl Wire for Fault {
+        fn send(&mut self, b: &[u8]) -> Result<(), String> {
+            self.peer.send(b)?;
+            let f = parse_eth_frame(b).unwrap();
+            let h = CommonHeader::decode(f.payload).unwrap();
+            if self.drop_reply == Some((h.src_port, h.opcode)) {
+                self.peer.pending.clear();
+                self.drop_reply = None;
+            }
+            if self.silent && h.is_audio() {
+                self.peer.echo[34..].fill(0);
+            }
+            if self.ambiguous && h.opcode == OP_DEV_PRESENCE {
+                let mut second = self.peer.pending.back().unwrap().clone();
+                second[11] ^= 1;
+                self.peer.pending.push_back(second);
+            }
+            Ok(())
+        }
+        fn recv(&mut self, b: &mut [u8]) -> Result<Option<usize>, String> {
+            self.peer.recv(b)
+        }
+    }
+    fn faulty() -> Fault {
+        Fault {
+            peer: Peer::new(16),
+            drop_reply: None,
+            silent: false,
+            ambiguous: false,
+        }
+    }
+    fn bench() -> Params {
+        Params {
+            target: DUT,
+            seconds: 1,
+            tone: true,
+            ..Params::default()
+        }
+    }
+    #[test]
+    fn missing_analog_return_and_muted_digital() {
+        let mut w = faulty();
+        w.silent = true;
+        let mut p = bench();
+        assert!(session(&mut w, &mut p, &AtomicBool::new(false), 123, true)
+            .unwrap_err()
+            .contains("measurement"));
+        assert_eq!(w.peer.node.owner(), None);
+        let mut w = faulty();
+        p.tone = false;
+        session(&mut w, &mut p, &AtomicBool::new(false), 456, true).unwrap();
+    }
+    #[test]
+    fn refuse_ambiguous_or_busy_device() {
+        let mut w = faulty();
+        w.ambiguous = true;
+        assert!(session(
+            &mut w,
+            &mut Params::default(),
+            &AtomicBool::new(false),
+            1,
+            true
+        )
+        .unwrap_err()
+        .contains("multiple"));
+        assert_eq!(w.peer.node.owner(), None);
+        let other = Mac([2, 1, 2, 3, 4, 5]);
+        let mut p = bench();
+        p.host = other;
+        send(&mut w.peer, &p, &request(SVC_DEV, OP_DEV_CLAIM, 77, &[])).unwrap();
+        w.peer.pending.clear();
+        assert!(
+            session(&mut w.peer, &mut bench(), &AtomicBool::new(false), 10, true)
+                .unwrap_err()
+                .contains("already claimed")
+        );
+        assert_eq!(w.peer.node.owner(), Some(other));
+    }
+    #[test]
+    fn lost_control_ack_releases_only_our_claim() {
+        for op in [(SVC_DEV, OP_DEV_CLAIM), (SVC_STREAM, OP_STREAM_SET_CONFIG)] {
+            let mut w = faulty();
+            w.drop_reply = Some(op);
+            let err = session(&mut w, &mut bench(), &AtomicBool::new(false), 23, true).unwrap_err();
+            assert!(err.starts_with("timeout:"), "{err}");
+            assert_eq!(w.peer.node.owner(), None);
+        }
+    }
+    #[test]
+    fn offline() {
+        run().unwrap()
+    }
+    #[test]
+    fn discontinuities_and_wrap() {
+        let mut m = Meter::default();
+        assert!(m.accept(u32::MAX - 15, 16));
+        assert!(m.accept(0, 16));
+        assert!(!m.accept(0, 16));
+        assert!(!m.accept(u32::MAX - 15, 16));
+        assert!(m.accept(48, 16));
+        assert_eq!((m.late, m.gaps, m.missing), (2, 1, 32));
+        m.observe(f32::NAN, f32::INFINITY, 48);
+        assert_eq!(m.bad, 2);
+    }
+}

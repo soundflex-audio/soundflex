@@ -12,7 +12,7 @@ Open-source Rust implementation of the Waves SoundGrid Layer-2 audio protocol (`
 - `crates/soundflex-transport-vsgudp`: Cross-platform (Windows, Linux, and `no_std` wire/reassembly/playout) SoundGrid-over-UDP (`SG-UDP v1`) Layer-3 transport with PLPMTUD, channel-aligned slicing, and Master-Clock-paced `FixedDelayPlayoutRing`.
 - `crates/soundflex-runtime`: Cross-platform transport selection, datapath loop, passive capture, and audio buffering.
 - `crates/soundflex-vst3`: Zero-dependency pure-Rust Windows VST3 host (Steinberg COM ABI, planar `f32` `BlockAdapter`, `IBStream` presets, Win32 `HWND` editor).
-- `apps/soundflex-debug`: Diagnostic, loopback, tone, and edge-bridge CLI (`list-ifaces`, `passive`, `meter`, `ctrl`, `rx-wav`, `loopback`, `tone`, `edge-bridge`).
+- `apps/soundflex-debug`: Diagnostic, loopback, tone, and edge-bridge CLI (`list-ifaces`, `passive`, `meter`, `ctrl`, `rx-wav`, `loopback`, `tone`, `edge-bridge`, `s32-test`).
 - `linux/openwsgnf`: Out-of-tree Linux kernel module for `/dev/wsgnf`.
 - `linux/vwsgnf`: Pure userspace `LD_PRELOAD` virtual `/dev/wsgnf` shared library (`libvwsgnf.so`) for running stock `AG_NSServer` without a kernel module (supports native L2 `AF_PACKET` and built-in L3 `SG-UDP v1`).
 
@@ -44,6 +44,42 @@ soundflex-debug loopback --iface eth1 --mac 02:00:00:00:00:99 --channels 8
 soundflex-debug edge-bridge --iface eth1 --udp "0.0.0.0:58908->10.200.0.2:58908" --delay-ms 10
 soundflex-debug --help
 ```
+
+## S32flex two-node test
+
+Use a dedicated wired link and S32flex with SoundGrid as the primary protocol.
+The S32 is the 48 kHz master. The host supplies control and stereo audio.
+No LV1, DSP server or desktop session is required. On Windows install Npcap
+and use the adapter name to the right of `|` in `list-ifaces`.
+
+```powershell
+.\soundflex-debug.exe s32-test --self-test
+.\soundflex-debug.exe list-ifaces
+$nic = '\Device\NPF_{REPLACE-WITH-ADAPTER-GUID}'
+.\soundflex-debug.exe s32-test --iface $nic --target auto
+```
+
+The self-test uses a simulated device and a synthetic return. The live command
+sends a presence query on the selected adapter. Use a specific S32flex MAC
+in place of `auto` to keep the query unicast. The session replaces routes,
+requests empty routes on exit and releases the device. It does not restore
+a previous show. Default TX is silence. A digital pass checks frame continuity,
+valid samples and host sends. It cannot establish analog output or actual
+device acceptance of every transmitted packet.
+
+For analog testing disconnect loudspeakers, turn IN 1 phantom power off, set
+a low input gain and connect XLR OUT 1 to IN 1 before using `--loopback`.
+It emits 997 Hz at -30 dBFS on OUT 1 only. A pass requires a dominant
+unclipped 997 Hz component on IN 1 above -80 dBFS.
+
+```powershell
+.\soundflex-debug.exe s32-test --iface $nic --target auto --loopback --duration 30
+```
+
+The default packet size is 16 samples. Use `--fpp 8` or `--fpp 32` to vary it.
+One second of warmup and 100 ms of silent tail surround the measurement.
+JSON summaries go to stdout, progress and failures to stderr. Check the exit
+code as well as `pass`; setup or transport failure can exit before a summary.
 
 ## License
 

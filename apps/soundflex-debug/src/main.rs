@@ -1,5 +1,6 @@
 mod edge_bridge;
 mod loopback;
+mod s32_test;
 mod tone;
 mod wav;
 
@@ -98,6 +99,7 @@ fn print_usage() {
         "SoundFlex diagnostic, verification & bidirectional loopback CLI\n\
          \n\
          Usage:\n\
+           soundflex-debug s32-test --help   (S32flex two-node bench)\n\
            soundflex-debug list-ifaces\n\
            soundflex-debug passive  [--iface <IFACE>] [--transport <mode>] [--duration <sec>]\n\
            soundflex-debug meter    [--iface <IFACE>] [--transport <mode>] [--duration <sec>]\n\
@@ -1075,6 +1077,13 @@ fn run_meter(args: &CliArgs) -> Result<(), String> {
 
 fn main() {
     let stop = install_ctrl_c_handler();
+    if std::env::args().nth(1).as_deref() == Some("s32-test") {
+        if let Err(e) = s32_test::run(stop) {
+            eprintln!("s32-test: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
