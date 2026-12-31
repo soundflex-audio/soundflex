@@ -10,5 +10,7 @@ description = "Zero-allocation no_std SoundGrid protocol library, audio codec, a
 # callers can host the hotpath inside a caller-chosen section (e.g. IRAM) without
 # introducing unsafe attributes into this crate.
 inline-hotpath = []
+# Also expose CompactNodeCore for single-frame embedded control. NodeCore is unchanged.
+compact = []
 
 [dependencies]

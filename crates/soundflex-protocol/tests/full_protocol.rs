@@ -2000,3 +2000,131 @@ fn multi_io_clock_handover_sticky_w8_w9_and_sync03_cookie() {
     );
     assert_eq!(node.activation(), Some((tok2, exact_at)));
 }
+
+// Both storage policies must be usable in the same binary, including when Cargo
+// unifies the compact feature from a different dependency.
+#[cfg(feature = "compact")]
+mod compact {
+    use super::*;
+    use core::mem::size_of;
+    use soundflex_protocol::control::{CompactConfig, StreamConfig};
+    use soundflex_protocol::node::CompactNodeCore;
+
+    fn body(token: u32, tx: u16, rx: u16, channels: u16) -> Vec<u8> {
+        let mut b = build_hw_set_config(token, 48_000, Mac::ZERO, Mac::ZERO, Mac::ZERO);
+        b.truncate(40);
+        let mut word = |v: u16| b.extend_from_slice(&v.to_le_bytes());
+        word(tx);
+        word(rx);
+        for i in 0..tx {
+            for v in [2, 4, 6, i, i + 9, 4, 8, 32, 0, channels] {
+                word(v);
+            }
+            for k in 0..channels {
+                word(0x8000 + i * 64 + k);
+            }
+            if channels % 2 == 1 {
+                word(0);
+            }
+        }
+        for i in 0..rx {
+            let latency = if i % 2 == 0 { 48 } else { ROUTED_RX_FLAGS };
+            for v in [2, 4, 6, i, 4, 8, latency, channels] {
+                word(v);
+            }
+            for k in 0..channels {
+                word(0x0f00 + k);
+                word(0x2000 + i * 64 + k);
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn identical_frames_and_tables_with_both_storage_policies() {
+        assert!(size_of::<CompactConfig>() <= 1792);
+        assert!(size_of::<NodeCore>() > size_of::<CompactNodeCore>() + 10_000);
+        let mac = Mac([2, 0, 0, 0, 0, 1]);
+        let src = Mac([2, 0, 0, 0, 0, 2]);
+        for profile in [
+            NodeProfile::HardwareIo(test_hw_rack(mac)),
+            NodeProfile::SoftwareDriver(DriverIdentity::new(mac, "driver", "1.0", 16).unwrap()),
+        ] {
+            let mut full = NodeCore::new(profile.clone(), 0);
+            let mut small = CompactNodeCore::new(profile, 0);
+            let mut now = 0;
+            for (token, tx, rx, n) in [
+                (1, 1, 13, 3),
+                (2, 32, 32, 1),
+                (3, 1, 1, 64),
+                (4, 0, 32, 0),
+                (5, 1, 1, 0),
+            ] {
+                let mut config = body(token, tx, rx, n);
+                for (op, data) in [
+                    (OP_STREAM_SET_CONFIG, config.as_slice()),
+                    (OP_STREAM_GET_TX_TABLE, &[0, 0, 32, 0][..]),
+                    (OP_STREAM_GET_RX_TABLE, &[0, 0, 32, 0][..]),
+                    (OP_STREAM_GET_RX_TABLE, &[1, 0, 3, 0][..]),
+                    (OP_STREAM_GET_RX_STATUS, &[0, 0, 16, 0][..]),
+                    (OP_STREAM_SET_CONFIG, &config[..config.len() - 1]),
+                ] {
+                    now += 10_000;
+                    let payload = make_ctrl_req(SVC_STREAM, SVC_VER_STREAM, op, 0, 1, 2, data);
+                    let frame = EthFrame {
+                        src,
+                        dst: mac,
+                        vlan_tci: None,
+                        payload: &payload,
+                    };
+                    let mut a = Vec::new();
+                    let mut b = Vec::new();
+                    let ea = full.handle_frame(&frame, now, |f| {
+                        a.push((f.dst, f.vlan_tci, f.payload.to_vec()))
+                    });
+                    let eb = small.handle_frame(&frame, now, |f| {
+                        b.push((f.dst, f.vlan_tci, f.payload.to_vec()))
+                    });
+                    assert_eq!(ea, eb);
+                    assert_eq!(a, b);
+                    assert!(!a.is_empty());
+                }
+                config.fill(0xff);
+                let a: &StreamConfig = full.active_config().unwrap();
+                let b = small.active_config().unwrap();
+                assert_eq!(b.token(), token);
+                assert_eq!(a.token, b.token());
+                assert_eq!(a.sample_rate, b.sample_rate());
+                assert_eq!(a.hw_listed_rx_count(), b.hw_listed_rx_count());
+                assert!(b.tx_streams().eq(a.tx_streams().iter().copied()));
+                assert!(b.rx_streams().eq(a.rx_streams().iter().copied()));
+            }
+            // Only the compact node has a single-frame limit. Failed loads keep the old map.
+            let big = body(6, 32, 32, 4);
+            let payload = make_ctrl_req(
+                SVC_STREAM,
+                SVC_VER_STREAM,
+                OP_STREAM_SET_CONFIG,
+                0,
+                1,
+                2,
+                &big,
+            );
+            let frame = EthFrame {
+                src,
+                dst: mac,
+                vlan_tci: None,
+                payload: &payload,
+            };
+            full.handle_frame(&frame, now + 10_000, |_| {});
+            assert_eq!(full.active_config().unwrap().token, 6);
+            assert!(matches!(
+                small.handle_frame(&frame, now + 10_000, |_| {}),
+                Some(NodeEvent::ConfigParseFailed {
+                    err: ProtoError::BufferTooSmall
+                })
+            ));
+            assert_eq!(small.active_config().unwrap().token(), 5);
+        }
+    }
+}

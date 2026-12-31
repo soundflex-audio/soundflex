@@ -1,3 +1,10 @@
+use core::borrow::Borrow;
+
+mod storage;
+pub(crate) use storage::ConfigStorage;
+#[cfg(feature = "compact")]
+pub use storage::CompactConfig;
+
 use crate::eth::Mac;
 use crate::header::STATUS_OK;
 
@@ -483,6 +490,19 @@ fn pad4_len(n: usize) -> usize {
 /// Embedded callers can validate first and then call [`parse_set_config`] directly into their
 /// persistent `StreamConfig` slot so malformed frames never corrupt active routing state.
 pub fn validate_set_config(body: &[u8]) -> Result<SetConfigSummary, ProtoError> {
+    visit_config(body, |_, _, _| {})
+}
+
+enum Direction {
+    Tx,
+    Rx,
+}
+
+// Offset callbacks are provisional until the entire packet has passed validation.
+fn visit_config(
+    body: &[u8],
+    mut visit: impl FnMut(Direction, usize, usize),
+) -> Result<SetConfigSummary, ProtoError> {
     if body.len() < 44 {
         return Err(ProtoError::TooShort);
     }
@@ -500,7 +520,8 @@ pub fn validate_set_config(body: &[u8]) -> Result<SetConfigSummary, ProtoError> 
     }
 
     let mut off = 44usize;
-    for _ in 0..usize::from(tx_count) {
+    for i in 0..usize::from(tx_count) {
+        visit(Direction::Tx, i, off);
         let entry_start = off;
         if off + 20 > body.len() {
             return Err(ProtoError::TooShort);
@@ -523,7 +544,8 @@ pub fn validate_set_config(body: &[u8]) -> Result<SetConfigSummary, ProtoError> 
         off += pad;
     }
 
-    for _ in 0..usize::from(rx_count) {
+    for i in 0..usize::from(rx_count) {
+        visit(Direction::Rx, i, off);
         if off + 16 > body.len() {
             return Err(ProtoError::TooShort);
         }
@@ -586,106 +608,113 @@ pub fn parse_set_config(body: &[u8], out: &mut StreamConfig) -> Result<(), Proto
 
     let mut off = 44usize;
 
-    for i in 0..usize::from(tx_count) {
-        let entry_start = off;
-        if off + 20 > body.len() {
-            return Err(ProtoError::TooShort);
-        }
-        let dst_mac = Mac([
-            body[off],
-            body[off + 1],
-            body[off + 2],
-            body[off + 3],
-            body[off + 4],
-            body[off + 5],
-        ]);
-        let index = read_u16_le(body, off + 6)?;
-        let dst_stream_id = read_u16_le(body, off + 8)?;
-        let flags = read_u16_le(body, off + 10)?;
-        let fpp = read_u16_le(body, off + 12)?;
-        let latency_samples = read_u16_le(body, off + 14)?;
-        let reserved = read_u16_le(body, off + 16)?;
-        let n = read_u16_le(body, off + 18)?;
-        off += 20;
-
-        if usize::from(n) > MAX_STREAM_CHANNELS {
-            return Err(ProtoError::TooManyChannels);
-        }
-        let ch_bytes = usize::from(n) * 2;
-        if off + ch_bytes > body.len() {
-            return Err(ProtoError::TooShort);
-        }
-
-        let slot = &mut out.tx[i];
-        *slot = TxStreamCfg::EMPTY;
-        slot.dst_mac = dst_mac;
-        slot.index = index;
-        slot.dst_stream_id = dst_stream_id;
-        slot.flags = flags;
-        slot.fpp = fpp;
-        slot.latency_samples = latency_samples;
-        slot.reserved = reserved;
-        slot.channel_count = n;
-        for c in 0..usize::from(n) {
-            slot.channels[c] = read_u16_le(body, off + c * 2)?;
-        }
-        off += ch_bytes;
-
-        let entry_len = off - entry_start;
-        let pad = pad4_len(entry_len) - entry_len;
-        if off + pad > body.len() {
-            return Err(ProtoError::TooShort);
-        }
-        off += pad;
+    for slot in &mut out.tx[..usize::from(tx_count)] {
+        off = read_tx_entry(body, off, slot)?;
     }
-
-    for i in 0..usize::from(rx_count) {
-        if off + 16 > body.len() {
-            return Err(ProtoError::TooShort);
-        }
-        let src_mac = Mac([
-            body[off],
-            body[off + 1],
-            body[off + 2],
-            body[off + 3],
-            body[off + 4],
-            body[off + 5],
-        ]);
-        let stream_id = read_u16_le(body, off + 6)?;
-        let flags = read_u16_le(body, off + 8)?;
-        let fpp = read_u16_le(body, off + 10)?;
-        let latency_samples = read_u16_le(body, off + 12)?;
-        let n = read_u16_le(body, off + 14)?;
-        off += 16;
-
-        if usize::from(n) > MAX_STREAM_CHANNELS {
-            return Err(ProtoError::TooManyChannels);
-        }
-        let map_bytes = usize::from(n) * 4;
-        if off + map_bytes > body.len() {
-            return Err(ProtoError::TooShort);
-        }
-
-        let slot = &mut out.rx[i];
-        *slot = RxStreamCfg::EMPTY;
-        slot.src_mac = src_mac;
-        slot.stream_id = stream_id;
-        slot.flags = flags;
-        slot.fpp = fpp;
-        slot.latency_samples = latency_samples;
-        slot.channel_count = n;
-        for c in 0..usize::from(n) {
-            slot.map[c] = RxMapPair {
-                stream_ch: read_u16_le(body, off + c * 4)?,
-                local_ch: read_u16_le(body, off + c * 4 + 2)?,
-            };
-        }
-        off += map_bytes;
+    for slot in &mut out.rx[..usize::from(rx_count)] {
+        off = read_rx_entry(body, off, slot)?;
     }
 
     out.parsed_bytes = off;
     out.trailing_bytes = body.len() - off;
     Ok(())
+}
+
+fn read_tx_entry(body: &[u8], mut off: usize, slot: &mut TxStreamCfg) -> Result<usize, ProtoError> {
+    let entry_start = off;
+    if off + 20 > body.len() {
+        return Err(ProtoError::TooShort);
+    }
+    let dst_mac = Mac([
+        body[off],
+        body[off + 1],
+        body[off + 2],
+        body[off + 3],
+        body[off + 4],
+        body[off + 5],
+    ]);
+    let index = read_u16_le(body, off + 6)?;
+    let dst_stream_id = read_u16_le(body, off + 8)?;
+    let flags = read_u16_le(body, off + 10)?;
+    let fpp = read_u16_le(body, off + 12)?;
+    let latency_samples = read_u16_le(body, off + 14)?;
+    let reserved = read_u16_le(body, off + 16)?;
+    let n = read_u16_le(body, off + 18)?;
+    off += 20;
+
+    if usize::from(n) > MAX_STREAM_CHANNELS {
+        return Err(ProtoError::TooManyChannels);
+    }
+    let ch_bytes = usize::from(n) * 2;
+    if off + ch_bytes > body.len() {
+        return Err(ProtoError::TooShort);
+    }
+
+    *slot = TxStreamCfg::EMPTY;
+    slot.dst_mac = dst_mac;
+    slot.index = index;
+    slot.dst_stream_id = dst_stream_id;
+    slot.flags = flags;
+    slot.fpp = fpp;
+    slot.latency_samples = latency_samples;
+    slot.reserved = reserved;
+    slot.channel_count = n;
+    for c in 0..usize::from(n) {
+        slot.channels[c] = read_u16_le(body, off + c * 2)?;
+    }
+    off += ch_bytes;
+
+    let entry_len = off - entry_start;
+    let pad = pad4_len(entry_len) - entry_len;
+    if off + pad > body.len() {
+        return Err(ProtoError::TooShort);
+    }
+    off += pad;
+    Ok(off)
+}
+
+fn read_rx_entry(body: &[u8], mut off: usize, slot: &mut RxStreamCfg) -> Result<usize, ProtoError> {
+    if off + 16 > body.len() {
+        return Err(ProtoError::TooShort);
+    }
+    let src_mac = Mac([
+        body[off],
+        body[off + 1],
+        body[off + 2],
+        body[off + 3],
+        body[off + 4],
+        body[off + 5],
+    ]);
+    let stream_id = read_u16_le(body, off + 6)?;
+    let flags = read_u16_le(body, off + 8)?;
+    let fpp = read_u16_le(body, off + 10)?;
+    let latency_samples = read_u16_le(body, off + 12)?;
+    let n = read_u16_le(body, off + 14)?;
+    off += 16;
+
+    if usize::from(n) > MAX_STREAM_CHANNELS {
+        return Err(ProtoError::TooManyChannels);
+    }
+    let map_bytes = usize::from(n) * 4;
+    if off + map_bytes > body.len() {
+        return Err(ProtoError::TooShort);
+    }
+
+    *slot = RxStreamCfg::EMPTY;
+    slot.src_mac = src_mac;
+    slot.stream_id = stream_id;
+    slot.flags = flags;
+    slot.fpp = fpp;
+    slot.latency_samples = latency_samples;
+    slot.channel_count = n;
+    for c in 0..usize::from(n) {
+        slot.map[c] = RxMapPair {
+            stream_ch: read_u16_le(body, off + c * 4)?,
+            local_ch: read_u16_le(body, off + c * 4 + 2)?,
+        };
+    }
+    off += map_bytes;
+    Ok(off)
 }
 
 /// Encode `device.list_services` reply body (padded to 4 bytes).
@@ -873,8 +902,12 @@ pub fn encode_set_config_reply(
 /// Encode `stream.set_config` OK reply body for Hardware I/O (`0x000b` per RX entry with
 /// `stream_flags == 0x0380`, `0` for all TX entries and other RX entries, padded to 4).
 pub fn encode_set_config_reply_hw(cfg: &StreamConfig, out: &mut [u8]) -> Option<usize> {
-    let tx_count = cfg.tx_count;
-    let rx_count = cfg.rx_count;
+    encode_set_config_reply_hw_for(cfg, out)
+}
+
+pub(crate) fn encode_set_config_reply_hw_for<C: ConfigStorage>(cfg: &C, out: &mut [u8]) -> Option<usize> {
+    let tx_count = cfg.tx_count();
+    let rx_count = cfg.rx_count();
     let count = usize::from(tx_count) + usize::from(rx_count);
     let raw_len = 16 + count * 2;
     let total = pad4_len(raw_len);
@@ -882,8 +915,8 @@ pub fn encode_set_config_reply_hw(cfg: &StreamConfig, out: &mut [u8]) -> Option<
         return None;
     }
     out[0..4].copy_from_slice(&STATUS_OK.to_le_bytes());
-    out[4..8].copy_from_slice(&cfg.version.to_le_bytes());
-    out[8..12].copy_from_slice(&cfg.token.to_le_bytes());
+    out[4..8].copy_from_slice(&cfg.version().to_le_bytes());
+    out[8..12].copy_from_slice(&cfg.token().to_le_bytes());
     out[12..14].copy_from_slice(&tx_count.to_le_bytes());
     out[14..16].copy_from_slice(&rx_count.to_le_bytes());
     let mut off = 16;
@@ -891,7 +924,9 @@ pub fn encode_set_config_reply_hw(cfg: &StreamConfig, out: &mut [u8]) -> Option<
         out[off..off + 2].copy_from_slice(&0u16.to_le_bytes());
         off += 2;
     }
-    for r in cfg.rx_streams() {
+    for i in 0..cfg.rx_len() {
+        let entry = cfg.rx_at(i);
+        let r = entry.borrow();
         let code = if r.latency_samples == ROUTED_RX_FLAGS {
             HW_RX_ROUTED_RESULT
         } else {
@@ -917,6 +952,16 @@ pub fn encode_rx_table_reply_with_mode(
     max_entries: u16,
     out: &mut [u8],
 ) -> Option<usize> {
+    encode_rx_table_reply_with_mode_for(cfg, mode, first, max_entries, out)
+}
+
+pub(crate) fn encode_rx_table_reply_with_mode_for<C: ConfigStorage>(
+    cfg: Option<&C>,
+    mode: RxTableMode,
+    first: u16,
+    max_entries: u16,
+    out: &mut [u8],
+) -> Option<usize> {
     if out.len() < 32 {
         return None;
     }
@@ -929,9 +974,8 @@ pub fn encode_rx_table_reply_with_mode(
         return Some(32);
     };
 
-    let rx = cfg.rx_streams();
     let total_listed: usize = match mode {
-        RxTableMode::SoftwareDriverLocalCh => rx.len(),
+        RxTableMode::SoftwareDriverLocalCh => cfg.rx_len(),
         RxTableMode::HardwareIoStreamCh => usize::from(cfg.hw_listed_rx_count()),
     };
     let start = usize::from(first).min(total_listed);
@@ -941,15 +985,17 @@ pub fn encode_rx_table_reply_with_mode(
     let returned = end - start;
 
     out[0..4].copy_from_slice(&STATUS_OK.to_le_bytes());
-    out[4..8].copy_from_slice(&cfg.token.to_le_bytes());
-    out[8..24].copy_from_slice(&cfg.controller_guid);
+    out[4..8].copy_from_slice(&cfg.token().to_le_bytes());
+    out[8..24].copy_from_slice(&cfg.controller_guid());
     out[24..28].copy_from_slice(&1u32.to_le_bytes());
     out[28..30].copy_from_slice(&(returned as u16).to_le_bytes());
     out[30..32].copy_from_slice(&(total_listed as u16).to_le_bytes());
 
     let mut off = 32;
     let mut listed_idx = 0usize;
-    for r in rx {
+    for i in 0..cfg.rx_len() {
+        let entry = cfg.rx_at(i);
+        let r = entry.borrow();
         if mode == RxTableMode::HardwareIoStreamCh && r.latency_samples == ROUTED_RX_FLAGS {
             continue;
         }
@@ -1008,6 +1054,15 @@ pub fn encode_tx_table_reply_opt(
     max_entries: u16,
     out: &mut [u8],
 ) -> Option<usize> {
+    encode_tx_table_reply_opt_for(cfg, first, max_entries, out)
+}
+
+pub(crate) fn encode_tx_table_reply_opt_for<C: ConfigStorage>(
+    cfg: Option<&C>,
+    first: u16,
+    max_entries: u16,
+    out: &mut [u8],
+) -> Option<usize> {
     if out.len() < 32 {
         return None;
     }
@@ -1020,20 +1075,20 @@ pub fn encode_tx_table_reply_opt(
         return Some(32);
     };
 
-    let tx = cfg.tx_streams();
-    let start = usize::from(first).min(tx.len());
-    let end = start.saturating_add(usize::from(max_entries)).min(tx.len());
-    let slice = &tx[start..end];
+    let start = usize::from(first).min(cfg.tx_len());
+    let end = start.saturating_add(usize::from(max_entries)).min(cfg.tx_len());
 
     out[0..4].copy_from_slice(&STATUS_OK.to_le_bytes());
-    out[4..8].copy_from_slice(&cfg.token.to_le_bytes());
-    out[8..24].copy_from_slice(&cfg.controller_guid);
+    out[4..8].copy_from_slice(&cfg.token().to_le_bytes());
+    out[8..24].copy_from_slice(&cfg.controller_guid());
     out[24..28].copy_from_slice(&1u32.to_le_bytes());
-    out[28..30].copy_from_slice(&(slice.len() as u16).to_le_bytes());
-    out[30..32].copy_from_slice(&(tx.len() as u16).to_le_bytes());
+    out[28..30].copy_from_slice(&((end - start) as u16).to_le_bytes());
+    out[30..32].copy_from_slice(&(cfg.tx_len() as u16).to_le_bytes());
 
     let mut off = 32;
-    for t in slice {
+    for i in start..end {
+        let entry = cfg.tx_at(i);
+        let t = entry.borrow();
         let chs = t.channels();
         let entry_raw = 16 + chs.len() * 2;
         let entry_len = pad4_len(entry_raw);

@@ -3,7 +3,7 @@
 //! A single binary/firmware image switches between `SG driver` (`SoftwareDriver`) and
 //! SoundGrid Hardware I/O (`DiGiGrid D`, `IOC`, `DiGiCo SD IO 64CH`, or runtime-populated
 //! multi-channel digital/preamp bridge profiles) purely from runtime [`NodeProfile`] data
-//! (e.g. Flash/NVS or CLI), with zero compile-time feature flags and zero stack allocation
+//! (e.g. Flash/NVS or CLI), without stack allocation
 //! of the ~15 KB state machine.
 
 use crate::clock::{
@@ -15,9 +15,9 @@ use crate::clock::{
 };
 use crate::control::{
     align_up_512, encode_activate_config_reply, encode_firmware_version, encode_host_info,
-    encode_list_services, encode_rx_status_reply_with_default, encode_rx_table_reply_with_mode,
-    encode_set_config_reply, encode_set_config_reply_hw, encode_stream_caps,
-    encode_svc16_op30_reply, encode_tx_table_reply_opt, parse_set_config, validate_set_config,
+    encode_list_services, encode_rx_status_reply_with_default, encode_rx_table_reply_with_mode_for,
+    encode_set_config_reply, encode_set_config_reply_hw_for, encode_stream_caps,
+    encode_svc16_op30_reply, encode_tx_table_reply_opt_for,
     FirmwareProfile, ProtoError, RxTableMode, StreamCapsProfile, StreamConfig,
 };
 use crate::device::SoundGridDevice;
@@ -422,13 +422,20 @@ const fn is_hw_owner_only(svc: u16, op: u8) -> bool {
 /// Supports stack-safe initialization for FreeRTOS tasks (4–8 KB stacks):
 /// place in a `static` via [`NodeCore::new_unconfigured`] (`const fn`) and call
 /// [`NodeCore::init_in_place`] at boot with the runtime [`NodeProfile`].
-pub struct NodeCore {
+pub type NodeCore = ProtocolNode<StreamConfig>;
+
+/// Single-frame indexed storage. Opting into the feature never changes [`NodeCore`].
+#[cfg(feature = "compact")]
+pub type CompactNodeCore = ProtocolNode<crate::control::CompactConfig>;
+
+/// Shared protocol engine. Construct it through one of the storage-specific aliases.
+pub struct ProtocolNode<C> {
     profile: NodeProfile,
     owner: Option<Mac>,
     in_ch: u16,
     out_ch: u16,
     has_config: bool,
-    config: StreamConfig,
+    config: C,
     token: u32,
     activated: u32,
     running: u32,
@@ -446,7 +453,8 @@ pub struct NodeCore {
     reply_buf: [u8; SCRATCH_REPLY_LEN],
 }
 
-impl NodeCore {
+#[allow(private_bounds)]
+impl<C: crate::control::ConfigStorage> ProtocolNode<C> {
     /// Construct an unconfigured `NodeCore` in `const` context (e.g. inside a `static`) without
     /// ever constructing the ~15 KB struct on a task stack. Call [`Self::init_in_place`] before use.
     pub const fn new_unconfigured() -> Self {
@@ -456,7 +464,7 @@ impl NodeCore {
             in_ch: 0,
             out_ch: 0,
             has_config: false,
-            config: StreamConfig::empty(),
+            config: C::EMPTY,
             token: 0,
             activated: 0,
             running: 0,
@@ -492,12 +500,7 @@ impl NodeCore {
     pub fn init_in_place(&mut self, profile: NodeProfile, now_us: u64) {
         self.owner = None;
         self.has_config = false;
-        self.config.tx_count = 0;
-        self.config.rx_count = 0;
-        self.config.token = 0;
-        self.config.version = 0;
-        self.config.sample_rate = 0;
-        self.config.controller_guid = [0; 16];
+        self.config.clear();
         self.token = 0;
         self.activated = 0;
         self.running = 0;
@@ -575,7 +578,7 @@ impl NodeCore {
         (self.in_ch, self.out_ch)
     }
 
-    pub fn active_config(&self) -> Option<&StreamConfig> {
+    pub fn active_config(&self) -> Option<&C> {
         if self.has_config {
             Some(&self.config)
         } else {
@@ -910,8 +913,8 @@ impl NodeCore {
             if !self.profile.is_hardware_io() {
                 if hdr.opcode == OP_SYNC_BEACON
                     && self.has_config
-                    && self.config.clock_master != Mac::ZERO
-                    && frame.src == self.config.clock_master
+                    && self.config.clock_master() != Mac::ZERO
+                    && frame.src == self.config.clock_master()
                 {
                     if let Some(beacon) = crate::control::SyncBeacon::decode_body(body) {
                         self.clock.observe_sync_beacon(now_us, &beacon);
@@ -1415,14 +1418,14 @@ impl NodeCore {
                 None
             }
             (SVC_STREAM, OP_STREAM_SET_CONFIG) => {
-                // Validate first without putting a 13.5 KB StreamConfig on stack.
-                match validate_set_config(body) {
+                // Reject malformed requests before replacing any active routing state.
+                match C::validate(body) {
                     Ok(summary) => {
                         let is_same = match &self.profile {
                             NodeProfile::HardwareIo(_) => summary.token == self.token,
                             NodeProfile::SoftwareDriver(_) => {
                                 self.has_config
-                                    && summary.token == self.config.token
+                                    && summary.token == self.config.token()
                                     && summary.token != 0
                             }
                         };
@@ -1435,8 +1438,8 @@ impl NodeCore {
                         }
 
                         let prev_clock_master =
-                            self.has_config.then_some(self.config.clock_master);
-                        if let Err(err) = parse_set_config(body, &mut self.config) {
+                            self.has_config.then_some(self.config.clock_master());
+                        if let Err(err) = self.config.load(body) {
                             self.emit_simple_reply(
                                 frame.src,
                                 &hdr,
@@ -1448,11 +1451,11 @@ impl NodeCore {
                         }
                         self.has_config = true;
                         if !self.profile.is_hardware_io()
-                            && prev_clock_master != Some(self.config.clock_master)
+                            && prev_clock_master != Some(self.config.clock_master())
                         {
                             self.clock.clear_observed_clock();
                         }
-                        self.token = self.config.token;
+                        self.token = self.config.token();
                         if self.activated == self.token {
                             self.activated = 0;
                         }
@@ -1473,16 +1476,16 @@ impl NodeCore {
                         let rep = hdr.make_reply(None);
                         let _ = rep.encode(&mut self.reply_buf[..HEADER_LEN]);
                         let blen = if self.profile.is_hardware_io() {
-                            encode_set_config_reply_hw(
+                            encode_set_config_reply_hw_for(
                                 &self.config,
                                 &mut self.reply_buf[HEADER_LEN..],
                             )
                         } else {
                             encode_set_config_reply(
-                                self.config.version,
-                                self.config.token,
-                                self.config.tx_count,
-                                self.config.rx_count,
+                                self.config.version(),
+                                self.config.token(),
+                                self.config.tx_count(),
+                                self.config.rx_count(),
                                 &mut self.reply_buf[HEADER_LEN..],
                             )
                         };
@@ -1494,10 +1497,10 @@ impl NodeCore {
                             });
                         }
                         Some(NodeEvent::ConfigUpdated {
-                            token: self.config.token,
-                            sample_rate: self.config.sample_rate,
-                            tx_count: self.config.tx_count,
-                            rx_count: self.config.rx_count,
+                            token: self.config.token(),
+                            sample_rate: self.config.sample_rate(),
+                            tx_count: self.config.tx_count(),
+                            rx_count: self.config.rx_count(),
                         })
                     }
                     Err(err) => {
@@ -1583,7 +1586,7 @@ impl NodeCore {
                 } else {
                     None
                 };
-                if let Some(blen) = encode_rx_table_reply_with_mode(
+                if let Some(blen) = encode_rx_table_reply_with_mode_for(
                     cfg,
                     mode,
                     first,
@@ -1615,7 +1618,7 @@ impl NodeCore {
                     None
                 };
                 if let Some(blen) =
-                    encode_tx_table_reply_opt(cfg, first, mx, &mut self.reply_buf[HEADER_LEN..])
+                    encode_tx_table_reply_opt_for(cfg, first, mx, &mut self.reply_buf[HEADER_LEN..])
                 {
                     emit(TxFrame {
                         dst: frame.src,
@@ -1640,7 +1643,7 @@ impl NodeCore {
                     };
                     (self.running, total, HW_RX_STATUS_DEFAULT_OFFSET)
                 } else if self.has_config {
-                    (self.config.token, self.config.rx_count, 0)
+                    (self.config.token(), self.config.rx_count(), 0)
                 } else {
                     (0, 0, 0)
                 };
