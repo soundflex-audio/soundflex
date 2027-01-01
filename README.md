@@ -35,6 +35,18 @@ Linux userspace `LD_PRELOAD` `/dev/wsgnf` library (zero kernel module):
 make -C linux/vwsgnf
 ```
 
+## Embedded stream storage
+
+`soundflex-protocol` exposes `node::NodeCore` with resident channel arrays.
+For a smaller RAM footprint, enable the `compact` Cargo feature and select
+`node::CompactNodeCore` explicitly. Both types can coexist. They share
+wire codecs, stream limits and duplicate detection.
+
+The compact node indexes one SET_CONFIG body of up to 1,536 bytes and
+decodes entries on demand. Iterate over the entries directly to keep the
+stack small. For targets with enough RAM, `NodeCore` avoids repeated
+decoding. Enabling the feature alone leaves existing callers unchanged.
+
 ## CLI Examples
 
 ```bash
