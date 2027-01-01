@@ -1,4 +1,7 @@
-//! Two-node bench: the S32 supplies the clock. No application audio engine or DSP.
+//! Two-node bench: the selected device supplies the clock. No application audio engine or DSP.
+use super::{hardware_device, DeviceChoice};
+use soundflex_protocol::device::SoundGridDevice;
+use soundflex_protocol::node::{HardwareProfile, NodeProfile};
 use soundflex_protocol::{
     audio::{encode_audio_packet, parse_audio_packet, AudioPacketHeader},
     eth::{encode_eth_frame, parse_eth_frame, Mac, MAX_ETH_FRAME_LEN},
@@ -14,12 +17,12 @@ const RATE: u32 = 48000;
 const HOST: Mac = Mac([2, 0, 0, 0, 0, 0x99]);
 const FREQ: f64 = 997.0;
 const LEVEL: f64 = 0.03162277660168379; // -30 dBFS peak
-const HELP: &str = r#"soundflex-debug s32-test --iface NAME --target MAC|auto [--duration 10] [--fpp 8|16|32]
+const HELP: &str = r#"soundflex-debug io-test --device MODEL --iface NAME --target MAC|auto [--duration 10] [--fpp 8|16|32]
                          [--mac HOST_MAC] [--transport auto|npcap|...] [--loopback]
-soundflex-debug s32-test --self-test
+soundflex-debug io-test --device MODEL --self-test
 
-Dedicated bench only. Replaces current routes and selects S32 as 48 kHz master.
-auto sends a presence request on the specified interface and requires exactly one S32flex.
+Dedicated bench only. Replaces current routes and selects the device as 48 kHz master.
+auto sends a presence request on the specified interface and requires exactly one matching device.
 Default: exchange silence for 10 seconds and check the incoming stream.
 --loopback: send a -30 dBFS 997 Hz tone on OUT 1; connect only OUT 1 to IN 1,
             disconnect speakers and turn phantom power off first. OUT 2 stays silent.
@@ -28,15 +31,17 @@ Shutdown requests empty routes and releases ownership. Previous routes are not r
 
 #[derive(Debug)]
 struct Params {
+    model: DeviceChoice,
     host: Mac,
     target: Mac,
     fpp: u16,
     seconds: u32,
     tone: bool,
 }
-impl Default for Params {
-    fn default() -> Self {
+impl Params {
+    fn new(model: DeviceChoice) -> Self {
         Self {
+            model,
             host: HOST,
             target: Mac::BROADCAST,
             fpp: 16,
@@ -44,6 +49,31 @@ impl Default for Params {
             tone: false,
         }
     }
+}
+
+fn profile(model: DeviceChoice) -> Result<HardwareProfile, String> {
+    let NodeProfile::HardwareIo(hw) = hardware_device(model, Mac::ZERO)?.profile() else {
+        return Err("expected a hardware I/O profile".into());
+    };
+    let caps = hw.caps;
+    let rate_idx = caps
+        .active_rates()
+        .iter()
+        .position(|&rate| rate == RATE)
+        .ok_or_else(|| format!("{} lacks 48 kHz support", model.name()))?;
+    let (rx, tx) = caps.channels_for_rate_idx(rate_idx, hw.rx_channels, hw.tx_channels);
+    if rx < 2
+        || tx < 2
+        || !hw.allow_master
+        || !hw.has_service(SVC_CLOCK)
+        || !hw.has_service(SVC_STREAM)
+    {
+        return Err(format!(
+            "{} cannot run the stereo, device-master test (RX {rx}, TX {tx})",
+            model.name()
+        ));
+    }
+    Ok(hw)
 }
 
 fn mac(s: &str) -> Result<Mac, String> {
@@ -60,9 +90,17 @@ pub fn run(stop: &AtomicBool) -> Result<(), String> {
             .is_some_and(|s| matches!(s.as_str(), "-h" | "--help"))
     {
         println!("{HELP}");
+        let supported = DeviceChoice::MODELS
+            .iter()
+            .filter_map(|(name, model)| profile(*model).is_ok().then_some(*name))
+            .collect::<Vec<_>>();
+        println!("Stereo profiles: {}", supported.join(", "));
         return Ok(());
     }
-    let mut p = Params::default();
+    let mut model = None;
+    let mut seconds = 10;
+    let mut fpp = 16;
+    let mut tone = false;
     let mut iface = None;
     let mut choice = TransportChoice::Auto;
     let mut target = None;
@@ -74,6 +112,12 @@ pub fn run(stop: &AtomicBool) -> Result<(), String> {
                 .ok_or_else(|| format!("missing value for {flag}"))
         };
         match flag.as_str() {
+            "--device" => {
+                if model.is_some() {
+                    return Err("specify --device only once".into());
+                }
+                model = Some(DeviceChoice::parse(&val()?)?);
+            }
             "--iface" => iface = Some(val()?),
             "--transport" => choice = TransportChoice::parse(&val()?)?,
             "--target" => {
@@ -85,12 +129,25 @@ pub fn run(stop: &AtomicBool) -> Result<(), String> {
                 });
             }
             "--mac" => host = Some(mac(&val()?)?),
-            "--duration" => p.seconds = val()?.parse().map_err(|_| "expected whole seconds")?,
-            "--fpp" => p.fpp = val()?.parse().map_err(|_| "invalid fpp")?,
-            "--loopback" => p.tone = true,
+            "--duration" => seconds = val()?.parse().map_err(|_| "expected whole seconds")?,
+            "--fpp" => fpp = val()?.parse().map_err(|_| "invalid fpp")?,
+            "--loopback" => tone = true,
             "--self-test" => offline = true,
-            _ => return Err(format!("unknown s32-test option: {flag}")),
+            _ => return Err(format!("unknown io-test option: {flag}")),
         }
+    }
+    let model = model.ok_or("missing --device MODEL (see io-test --help)")?;
+    let hw = profile(model)?;
+    let mut p = Params {
+        seconds,
+        fpp,
+        tone,
+        ..Params::new(model)
+    };
+    if !(hw.caps.tx_block_size_min..=hw.caps.tx_block_size_max).contains(&fpp)
+        || !(hw.caps.rx_block_size_min..=hw.caps.rx_block_size_max).contains(&fpp)
+    {
+        return Err(format!("{} does not support fpp {fpp}", model.name()));
     }
     if !(1..=86400).contains(&p.seconds) || !matches!(p.fpp, 8 | 16 | 32) {
         return Err("duration must be 1..86400 seconds and fpp 8, 16 or 32".into());
@@ -99,14 +156,14 @@ pub fn run(stop: &AtomicBool) -> Result<(), String> {
         if iface.is_some() || target.is_some() || host.is_some() || p.tone {
             return Err("use --self-test without hardware options".into());
         }
-        return simulation::run();
+        return simulation::run(model);
     }
     let iface = iface
         .filter(|s| !s.is_empty())
         .ok_or("specify --iface (see list-ifaces)")?;
     p.target = target.ok_or("specify --target MAC or --target auto on a dedicated link")?;
     if choice == TransportChoice::VsgUdp {
-        return Err("s32-test requires a physical L2 transport".into());
+        return Err("io-test requires a physical L2 transport".into());
     }
     #[cfg(target_os = "linux")]
     if host.is_none() {
@@ -228,6 +285,11 @@ impl<W: Wire> Controller<'_, W> {
         self.seq = self.seq.wrapping_add(1);
         let cookie = self.seq;
         let ping = service == SVC_DEV && op == OP_DEV_PRESENCE;
+        let expected = if ping {
+            Some(profile(self.p.model)?)
+        } else {
+            None
+        };
         let query = request(service, op, cookie, body);
         let mut buf = [0; MAX_ETH_FRAME_LEN];
         let mut found = None;
@@ -262,6 +324,27 @@ impl<W: Wire> Controller<'_, W> {
                 continue;
             }
             let b = &f.payload[HEADER_LEN..];
+            // A broadcast can receive replies from unrelated devices. Match
+            // the requested identity before interpreting ownership or status.
+            if let Some(hw) = &expected {
+                let Some(len) = word(b, 8) else { continue };
+                let Some(name) = b.get(12..12 + len.min(32) as usize) else {
+                    continue;
+                };
+                let wanted = hw.presence_name_bytes();
+                if len > 32 || name.trim_ascii_end() != wanted.trim_ascii_end() {
+                    if !self.p.target.is_broadcast() {
+                        return Err(format!(
+                            "{} reports {:?}, expected {} ({:?})",
+                            f.src,
+                            String::from_utf8_lossy(name),
+                            self.p.model.name(),
+                            String::from_utf8_lossy(wanted)
+                        ));
+                    }
+                    continue;
+                }
+            }
             let status = word(b, 0).ok_or("short control reply")?;
             if status != STATUS_OK {
                 return Err(format!(
@@ -276,14 +359,6 @@ impl<W: Wire> Controller<'_, W> {
             if !ping {
                 return Ok(b.to_vec());
             }
-            let Some(len) = word(b, 8) else { continue };
-            if f.src.0[..2] != [2, 0x53]
-                || len > 32
-                || b.get(12..12 + len as usize)
-                    .is_none_or(|name| name.trim_ascii_end() != b"Dspro_sg4k")
-            {
-                continue;
-            }
             if word(b, 4) == Some(1) && self.cleaning {
                 return Ok(f.src.0.to_vec());
             }
@@ -296,7 +371,7 @@ impl<W: Wire> Controller<'_, W> {
                 );
             }
             if found.is_some_and(|prev| prev != f.src) {
-                return Err("multiple S32flex devices, use --target MAC".into());
+                return Err("multiple matching devices, use --target MAC".into());
             }
             found = Some(f.src);
             if !self.p.target.is_broadcast() {
@@ -306,7 +381,7 @@ impl<W: Wire> Controller<'_, W> {
         if let Some(m) = found {
             return Ok(m.0.to_vec());
         }
-        Err(format!("timeout: service {service} op {op:#x} target {} (check interface, S32flex firmware and link)",self.p.target))
+        Err(format!("timeout: service {service} op {op:#x} target {} (check interface, {} identity and link)",self.p.target,self.p.model.name()))
     }
 
     fn route(&mut self, token: u32, enabled: bool) -> Result<u32, String> {
@@ -468,7 +543,7 @@ fn measure(w: &mut impl Wire, p: &Params, token: u32, stop: &AtomicBool) -> Resu
             return Err("unexpected sample clock jump".into());
         }
         let elapsed = pos.saturating_sub(warm);
-        // Use the S32 clock, never a Windows sleep or a wall-clock packet schedule.
+        // Use the device clock, never a Windows sleep or a wall-clock packet schedule.
         audio_frame(
             w,
             p,
@@ -515,7 +590,8 @@ fn session(
     .command(SVC_DEV, OP_DEV_PRESENCE, &[])?;
     p.target = Mac(detected.try_into().map_err(|_| "invalid target address")?);
     eprintln!(
-        "[s32-test] target={} 48000 Hz stereo fpp={} {}{}",
+        "[io-test] device={} target={} 48000 Hz stereo fpp={} {}{}",
+        p.model.name(),
         p.target,
         p.fpp,
         if offline { "SIMULATED " } else { "" },
@@ -548,13 +624,14 @@ fn session(
     let before = c.wire.drops();
     let result = (|| {
         let mut clock = p.target.0.to_vec();
-        clock.extend([1, 1]);
+        let hw = profile(p.model)?;
+        clock.extend([hw.own_clock_class, hw.own_clock_prio]);
         clock.extend(RATE.to_le_bytes());
         clock.extend([0; 4]);
         c.command(SVC_CLOCK, OP_CLOCK_ANNOUNCE_MASTER, &clock)?;
         configured = true;
         let at = c.route(token, true)?;
-        eprintln!("[s32-test] token={token:08x} activation={at}, warming up for 1 s");
+        eprintln!("[io-test] token={token:08x} activation={at}, warming up for 1 s");
         measure(c.wire, p, token, stop)
     })();
     let drops = c.wire.drops().zip(before).map(|(a, b)| a.saturating_sub(b));
@@ -584,7 +661,8 @@ fn session(
         && m.samples == u64::from(p.seconds) * u64::from(RATE)
         && (!p.tone || tone_ok);
     println!(
-        r#"{{"test":"s32","simulated":{},"target":"{}","mode":"{}","rate":48000,"fpp":{},"frames_each_way":{},"samples_measured":{},"gaps":{},"missing_samples":{},"duplicate_or_late":{},"nonfinite":{},"capture_drops":{},"input_rms_dbfs":[{:.2},{:.2}],"input_peak_dbfs":[{:.2},{:.2}],"in1_997_dbfs":{:.2},"cleanup_ack":{},"pass":{}}}"#,
+        r#"{{"test":"io","device":"{}","simulated":{},"target":"{}","mode":"{}","rate":48000,"fpp":{},"frames_each_way":{},"samples_measured":{},"gaps":{},"missing_samples":{},"duplicate_or_late":{},"nonfinite":{},"capture_drops":{},"input_rms_dbfs":[{:.2},{:.2}],"input_peak_dbfs":[{:.2},{:.2}],"in1_997_dbfs":{:.2},"cleanup_ack":{},"pass":{}}}"#,
+        p.model.name(),
         offline,
         p.target,
         if p.tone { "analog" } else { "digital" },

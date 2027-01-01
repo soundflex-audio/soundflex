@@ -1,11 +1,10 @@
 //! In-memory protocol peer plus a synthetic, packet-delayed analog return.
 //! No adapters, sockets or audio devices are opened by this path.
 use super::*;
-use soundflex_devices::dspro::DsProStageGrid;
 use soundflex_protocol::node::NodeCore;
 use std::collections::VecDeque;
 
-const DUT: Mac = Mac([2, 0x53, 0x11, 0x22, 0x33, 0x44]);
+const DUT: Mac = Mac([2, 0xab, 0x11, 0x22, 0x33, 0x44]);
 struct Peer {
     node: NodeCore,
     pending: VecDeque<Vec<u8>>,
@@ -15,9 +14,12 @@ struct Peer {
     fpp: u16,
 }
 impl Peer {
-    fn new(fpp: u16) -> Self {
+    fn new(model: DeviceChoice, fpp: u16) -> Self {
         Self {
-            node: NodeCore::simulate(&DsProStageGrid::sg4000(DUT), 0),
+            node: NodeCore::simulate(
+                &hardware_device(model, DUT).expect("validated hardware profile"),
+                0,
+            ),
             pending: VecDeque::new(),
             time: 0,
             st: u32::MAX - 1599,
@@ -95,15 +97,15 @@ impl Wire for Peer {
         Ok(encode_eth_frame(DUT, HOST, None, &self.echo, b))
     }
 }
-pub(super) fn run() -> Result<(), String> {
+pub(super) fn run(model: DeviceChoice) -> Result<(), String> {
     for fpp in [8, 16, 32] {
-        let mut peer = Peer::new(fpp);
+        let mut peer = Peer::new(model, fpp);
         let mut p = Params {
             target: DUT,
             fpp,
             tone: true,
             seconds: 1,
-            ..Params::default()
+            ..Params::new(model)
         };
         session(&mut peer, &mut p, &AtomicBool::new(false), 0x1a2b3c4d, true)?;
         if peer.node.owner().is_some()
@@ -152,7 +154,7 @@ mod tests {
     }
     fn faulty() -> Fault {
         Fault {
-            peer: Peer::new(16),
+            peer: Peer::new(DeviceChoice::DigiGridD, 16),
             drop_reply: None,
             silent: false,
             ambiguous: false,
@@ -163,7 +165,7 @@ mod tests {
             target: DUT,
             seconds: 1,
             tone: true,
-            ..Params::default()
+            ..Params::new(DeviceChoice::DigiGridD)
         }
     }
     #[test]
@@ -185,7 +187,7 @@ mod tests {
         w.ambiguous = true;
         assert!(session(
             &mut w,
-            &mut Params::default(),
+            &mut Params::new(DeviceChoice::DigiGridD),
             &AtomicBool::new(false),
             1,
             true
@@ -216,8 +218,36 @@ mod tests {
         }
     }
     #[test]
+    fn auto_ignores_other_models_on_the_same_link() {
+        let mut p = Params::new(DeviceChoice::DigiGridD);
+        p.seconds = 1;
+        let mut peer = Peer::new(p.model, 16);
+        let mut other = Peer::new(DeviceChoice::DsproSg1000, 16);
+        send(&mut other, &p, &request(SVC_DEV, OP_DEV_PRESENCE, 101, &[])).unwrap();
+        let mut reply = other.pending.pop_front().unwrap();
+        reply[11] ^= 1;
+        peer.pending.push_back(reply);
+        session(&mut peer, &mut p, &AtomicBool::new(false), 100, true).unwrap();
+        assert_eq!(p.target, DUT);
+    }
+
+    #[test]
+    fn wrong_model_does_not_claim_even_with_an_explicit_address() {
+        let mut peer = Peer::new(DeviceChoice::DsproSg4000, 16);
+        let err = session(&mut peer, &mut bench(), &AtomicBool::new(false), 12, true).unwrap_err();
+        assert!(err.contains("expected digigrid-d"), "{err}");
+        assert_eq!(peer.node.owner(), None);
+        assert!(profile(DeviceChoice::DigiGridQ).is_err());
+        assert!(profile(DeviceChoice::Driver).is_err());
+    }
+
+    #[test]
     fn offline() {
-        run().unwrap()
+        for &(_, model) in DeviceChoice::MODELS {
+            if profile(model).is_ok() {
+                run(model).unwrap();
+            }
+        }
     }
     #[test]
     fn discontinuities_and_wrap() {

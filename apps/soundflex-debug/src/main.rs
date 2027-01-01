@@ -1,6 +1,6 @@
 mod edge_bridge;
 mod loopback;
-mod s32_test;
+mod io_test;
 mod tone;
 mod wav;
 
@@ -52,7 +52,7 @@ enum Mode {
     EdgeBridge,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeviceChoice {
     Driver,
     DigiGridD,
@@ -67,6 +67,34 @@ enum DeviceChoice {
     TactusStage,
     DsproSg4000,
     DsproSg1000,
+}
+
+impl DeviceChoice {
+    const MODELS: &'static [(&'static str, Self)] = &[
+        ("driver", Self::Driver),
+        ("digigrid-d", Self::DigiGridD),
+        ("digigrid-m", Self::DigiGridM),
+        ("digigrid-q", Self::DigiGridQ),
+        ("digigrid-ioc", Self::DigiGridIoc),
+        ("yamaha-hy128", Self::YamahaHy128),
+        ("yamaha-py64", Self::YamahaPy64),
+        ("yamaha-my16", Self::YamahaMy16),
+        ("dn32-wsg", Self::Dn32Wsg),
+        ("wing-v2", Self::WingV2),
+        ("tactus-stage", Self::TactusStage),
+        ("dspro-sg4000", Self::DsproSg4000),
+        ("dspro-sg1000", Self::DsproSg1000),
+    ];
+
+    fn parse(name: &str) -> Result<Self, String> {
+        Self::MODELS.iter().find(|(id, _)| *id == name).map(|(_, model)| *model)
+            .ok_or_else(|| format!("invalid --device `{name}` (expected {})",
+                Self::MODELS.iter().map(|(id, _)| *id).collect::<Vec<_>>().join("|")))
+    }
+
+    fn name(self) -> &'static str {
+        Self::MODELS.iter().find(|(_, model)| *model == self).unwrap().0
+    }
 }
 
 struct CliArgs {
@@ -99,7 +127,7 @@ fn print_usage() {
         "SoundFlex diagnostic, verification & bidirectional loopback CLI\n\
          \n\
          Usage:\n\
-           soundflex-debug s32-test --help   (S32flex two-node bench)\n\
+           soundflex-debug io-test --help   (SoundGrid hardware test)\n\
            soundflex-debug list-ifaces\n\
            soundflex-debug passive  [--iface <IFACE>] [--transport <mode>] [--duration <sec>]\n\
            soundflex-debug meter    [--iface <IFACE>] [--transport <mode>] [--duration <sec>]\n\
@@ -212,26 +240,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--device" => {
                 let s = args.next().ok_or("--device requires a value")?;
-                cfg.device = match s.as_str() {
-                    "driver" => DeviceChoice::Driver,
-                    "digigrid-d" => DeviceChoice::DigiGridD,
-                    "digigrid-m" => DeviceChoice::DigiGridM,
-                    "digigrid-q" => DeviceChoice::DigiGridQ,
-                    "digigrid-ioc" => DeviceChoice::DigiGridIoc,
-                    "yamaha-hy128" => DeviceChoice::YamahaHy128,
-                    "yamaha-py64" => DeviceChoice::YamahaPy64,
-                    "yamaha-my16" => DeviceChoice::YamahaMy16,
-                    "dn32-wsg" => DeviceChoice::Dn32Wsg,
-                    "wing-v2" => DeviceChoice::WingV2,
-                    "tactus-stage" => DeviceChoice::TactusStage,
-                    "dspro-sg4000" => DeviceChoice::DsproSg4000,
-                    "dspro-sg1000" => DeviceChoice::DsproSg1000,
-                    other => {
-                        return Err(format!(
-                            "invalid --device `{other}` (expected driver|digigrid-d|digigrid-m|digigrid-q|digigrid-ioc|yamaha-hy128|yamaha-py64|yamaha-my16|dn32-wsg|wing-v2|tactus-stage|dspro-sg4000|dspro-sg1000)"
-                        ));
-                    }
-                };
+                cfg.device = DeviceChoice::parse(&s)?;
             }
             "--duration" => {
                 let s = args.next().ok_or("--duration requires a value")?;
@@ -350,35 +359,42 @@ fn build_device(args: &CliArgs) -> Result<AnyDevice, String> {
             .ok_or("invalid driver identity (hostname/version length)")?;
             Ok(AnyDevice::Static(dev))
         }
-        DeviceChoice::DigiGridD => Ok(AnyDevice::Static(soundflex_devices::digigrid::d(args.mac))),
-        DeviceChoice::DigiGridM => Ok(AnyDevice::Static(soundflex_devices::digigrid::m(args.mac))),
-        DeviceChoice::DigiGridQ => Ok(AnyDevice::Static(soundflex_devices::digigrid::q(args.mac))),
+        model => hardware_device(model, args.mac),
+    }
+}
+
+fn hardware_device(model: DeviceChoice, mac: Mac) -> Result<AnyDevice, String> {
+    match model {
+        DeviceChoice::Driver => Err("driver is not a hardware I/O device".into()),
+        DeviceChoice::DigiGridD => Ok(AnyDevice::Static(soundflex_devices::digigrid::d(mac))),
+        DeviceChoice::DigiGridM => Ok(AnyDevice::Static(soundflex_devices::digigrid::m(mac))),
+        DeviceChoice::DigiGridQ => Ok(AnyDevice::Static(soundflex_devices::digigrid::q(mac))),
         DeviceChoice::DigiGridIoc => Ok(AnyDevice::DigiGridRack(soundflex_devices::digigrid::ioc(
-            args.mac,
+            mac,
         ))),
         DeviceChoice::YamahaHy128 => Ok(AnyDevice::Static(soundflex_devices::yamaha::hy128(
-            args.mac,
+            mac,
         ))),
         DeviceChoice::YamahaPy64 => Ok(AnyDevice::Static(soundflex_devices::yamaha::py64(
-            args.mac,
+            mac,
         ))),
         DeviceChoice::YamahaMy16 => Ok(AnyDevice::Static(soundflex_devices::yamaha::my16(
-            args.mac,
+            mac,
         ))),
         DeviceChoice::Dn32Wsg => Ok(AnyDevice::Static(soundflex_devices::musictribe::dn32_wsg(
-            args.mac,
+            mac,
         ))),
         DeviceChoice::WingV2 => Ok(AnyDevice::Static(soundflex_devices::musictribe::wing_v2(
-            args.mac,
+            mac,
         ))),
         DeviceChoice::TactusStage => Ok(AnyDevice::TactusStage(soundflex_devices::tactus::stage(
-            args.mac,
+            mac,
         ))),
         DeviceChoice::DsproSg4000 => Ok(AnyDevice::DsProStageGrid(
-            soundflex_devices::dspro::sg4000(args.mac),
+            soundflex_devices::dspro::sg4000(mac),
         )),
         DeviceChoice::DsproSg1000 => Ok(AnyDevice::DsProStageGrid(
-            soundflex_devices::dspro::sg1000(args.mac),
+            soundflex_devices::dspro::sg1000(mac),
         )),
     }
 }
@@ -1077,9 +1093,9 @@ fn run_meter(args: &CliArgs) -> Result<(), String> {
 
 fn main() {
     let stop = install_ctrl_c_handler();
-    if std::env::args().nth(1).as_deref() == Some("s32-test") {
-        if let Err(e) = s32_test::run(stop) {
-            eprintln!("s32-test: {e}");
+    if std::env::args().nth(1).as_deref() == Some("io-test") {
+        if let Err(e) = io_test::run(stop) {
+            eprintln!("io-test: {e}");
             std::process::exit(1);
         }
         return;
