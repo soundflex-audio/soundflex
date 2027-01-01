@@ -2125,6 +2125,64 @@ fn software_driver_recovers_master_clock_from_beacon_and_stamps_tx_at_now() {
 }
 
 #[test]
+fn driver_master_clock_only_burst_keeps_wire_offset_across_host_pause() {
+    let profile = driver();
+    engine!(dp, profile, TxClockMode::Recovered, 4096);
+    let tok = 0x5152_0041;
+    let body = build_set_config_body(
+        tok, 96_000, MASTER_MAC,
+        &[(PEER_MAC, 0, 1, 32, &[0])],
+        &[(MASTER_MAC, 1, 32, &[])],
+    );
+    let ctrl = build_ctrl_eth(CTRL_MAC, OUR_MAC, SVC_STREAM, SVC_VER_STREAM,
+        OP_STREAM_SET_CONFIG, 0, &body);
+    frame(&mut dp, &ctrl, 1000, |_| {});
+    let base = u32::MAX - 63;
+    frame(&mut dp, &build_beacon_eth(MASTER_MAC, base, 96_000, tok), 2000, |_| {});
+    let mut sent = Vec::new();
+    for i in 0..8u32 {
+        let st = base.wrapping_add(32 * i);
+        let now = if i == 0 { 2000 } else { 4000 + u64::from(i) };
+        frame(&mut dp, &build_audio_eth(MASTER_MAC, OUR_MAC, tok, st, 32, 1, &[]), now, |raw| {
+            let packet = parse_audio_packet(parse_eth_frame(raw).unwrap().payload).unwrap();
+            sent.push(packet.header.sample_time);
+        });
+    }
+    assert_eq!(sent, (1..=8).map(|i| base.wrapping_add(i * 32)).collect::<Vec<_>>());
+    assert_eq!(dp.stats().tx_skips, 0);
+}
+
+#[test]
+fn recovered_driver_waits_for_clock_without_starving_receive() {
+    let profile = driver();
+    engine!(dp, profile, TxClockMode::Recovered, 4096);
+    let tok = 0x5152_0040;
+    let body = build_set_config_body(
+        tok, 96_000, MASTER_MAC,
+        &[(PEER_MAC, 0, 1, 16, &[0])],
+        &[(PEER_MAC, 1, 16, &[])],
+    );
+    let ctrl = build_ctrl_eth(CTRL_MAC, OUR_MAC, SVC_STREAM, SVC_VER_STREAM,
+        OP_STREAM_SET_CONFIG, 0, &body);
+    frame(&mut dp, &ctrl, 1000, |_| {});
+    let clock = |st| build_audio_eth(PEER_MAC, OUR_MAC, tok, st, 16, 1, &[]);
+    let mut sent = Vec::new();
+    let mut record = |raw: &[u8]| {
+        let packet = parse_audio_packet(parse_eth_frame(raw).unwrap().payload).unwrap();
+        sent.push(packet.header.sample_time);
+    };
+    frame(&mut dp, &clock(10000), 2000, &mut record);
+    // A delayed beacon makes the next wire timestamp temporarily too early.
+    frame(&mut dp, &build_beacon_eth(MASTER_MAC, 9904, 96_000, tok), 2100, |_| {});
+    frame(&mut dp, &clock(10016), 2167, |_| panic!("premature TX"));
+    assert!(!dp.has_backlog(), "runner must be able to read the next clock");
+    assert!(dp.next_deadline_us(2167).unwrap() > 2167);
+    frame(&mut dp, &build_beacon_eth(MASTER_MAC, 10032, 96_000, tok), 2300, &mut record);
+    frame(&mut dp, &clock(10032), 2334, &mut record);
+    assert_eq!(sent, [10016, 10032, 10048]);
+}
+
+#[test]
 fn software_driver_recovers_master_clock_from_clock_only_rx_when_no_beacon() {
     let profile = driver();
     engine!(dp, profile, TxClockMode::Recovered, 4096);

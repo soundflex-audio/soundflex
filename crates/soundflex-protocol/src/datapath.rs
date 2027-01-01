@@ -1535,9 +1535,23 @@ impl<'a> AudioDatapath<'a> {
                 };
                 deadline = deadline.min(next_st.min(p + step + r.grace));
             }
-            let recovered_m = self.core.recovered_sample_time(now).map(|st| expand(m, st));
-            self.stats.clock_recovered = recovered_m.is_some();
+            // A software transmitter paced exclusively by the configured master's
+            // clock-only packets already has an exact sample frontier. Extrapolating
+            // a beacon to host dispatch time can permanently advance wire ST when
+            // the OS delivers a burst of queued clock packets after a pause.
             let r = &self.routes[i];
+            let clock_paced = !self.core.profile().is_hardware_io()
+                && r.nr == 1
+                && r.audio_rx_count == 0
+                && self.core.active_config().is_some_and(|cfg| {
+                    cfg.token == r.token && cfg.clock_master == r.rx[0].mac
+                });
+            let recovered_m = if clock_paced {
+                Some(m)
+            } else {
+                self.core.recovered_sample_time(now).map(|st| expand(m, st))
+            };
+            self.stats.clock_recovered = recovered_m.is_some();
             for index in 0..r.nt {
                 let stream = &r.tx[index];
                 let clock = stream.count == 0;
@@ -1595,8 +1609,14 @@ impl<'a> AudioDatapath<'a> {
                                     self.tx_wire_st[index] = target_first;
                                     self.stats.tx_skips += 1;
                                 } else {
-                                    // Modestly ahead of live clock: hold TX until clock catches up.
-                                    self.dirty = true;
+                                    // Waiting on the clock is not runnable work. Busy retrying
+                                    // here prevents the host runner from reading clock packets.
+                                    let wait = (newest - m_now - max_early) as u64;
+                                    let rate = u64::from(self.stats.active_rate.max(1));
+                                    let us = (wait * 1_000_000).div_ceil(rate);
+                                    let due = now.saturating_add(us);
+                                    self.audio_due =
+                                        Some(self.audio_due.map_or(due, |d| d.min(due)));
                                     continue;
                                 }
                             }
