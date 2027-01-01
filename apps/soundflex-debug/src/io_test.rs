@@ -19,9 +19,13 @@ const FREQ: f64 = 997.0;
 const LEVEL: f64 = 0.03162277660168379; // -30 dBFS peak
 const HELP: &str = r#"soundflex-debug io-test --device MODEL --iface NAME --target MAC|auto [--duration 10] [--fpp 8|16|32]
                          [--mac HOST_MAC] [--transport auto|npcap|...] [--loopback]
+                         [--rate 48000|96000] [--patches N] [--latency SAMPLES | --sweep]
 soundflex-debug io-test --device MODEL --self-test
 
-Dedicated bench only. Replaces current routes and selects the device as 48 kHz master.
+Dedicated bench only. Replaces current routes and selects the device as master (default 48000 Hz).
+--patches N switches the second capture slot between IN 2 and IN 1 once per second.
+--sweep runs 32/48/64/96/128/160 sample RX latency at each supported fpp (or just --fpp).
+Duration is per point. Digital checks packet continuity only. Use loopback to check audio.
 auto sends a presence request on the specified interface and requires exactly one matching device.
 Default: exchange silence for 10 seconds and check the incoming stream.
 --loopback: send a -30 dBFS 997 Hz tone on OUT 1; connect only OUT 1 to IN 1,
@@ -35,6 +39,9 @@ struct Params {
     host: Mac,
     target: Mac,
     fpp: u16,
+    rate: u32,
+    patches: u32,
+    latency: u16,
     seconds: u32,
     tone: bool,
 }
@@ -45,6 +52,9 @@ impl Params {
             host: HOST,
             target: Mac::BROADCAST,
             fpp: 16,
+            rate: RATE,
+            patches: 0,
+            latency: 160,
             seconds: 10,
             tone: false,
         }
@@ -98,8 +108,12 @@ pub fn run(stop: &AtomicBool) -> Result<(), String> {
         return Ok(());
     }
     let mut model = None;
-    let mut seconds = 10;
-    let mut fpp = 16;
+    let mut seconds = None;
+    let mut fpp = None;
+    let mut latency = None;
+    let mut sweep = false;
+    let mut patches = 0;
+    let mut rate = RATE;
     let mut tone = false;
     let mut iface = None;
     let mut choice = TransportChoice::Auto;
@@ -129,8 +143,12 @@ pub fn run(stop: &AtomicBool) -> Result<(), String> {
                 });
             }
             "--mac" => host = Some(mac(&val()?)?),
-            "--duration" => seconds = val()?.parse().map_err(|_| "expected whole seconds")?,
-            "--fpp" => fpp = val()?.parse().map_err(|_| "invalid fpp")?,
+            "--duration" => seconds = Some(val()?.parse().map_err(|_| "expected whole seconds")?),
+            "--fpp" => fpp = Some(val()?.parse().map_err(|_| "invalid fpp")?),
+            "--sweep" => sweep = true,
+            "--latency" => latency = Some(val()?.parse().map_err(|_| "invalid latency")?),
+            "--patches" => patches = val()?.parse().map_err(|_| "invalid patch count")?,
+            "--rate" => rate = val()?.parse().map_err(|_| "invalid rate")?,
             "--loopback" => tone = true,
             "--self-test" => offline = true,
             _ => return Err(format!("unknown io-test option: {flag}")),
@@ -138,7 +156,37 @@ pub fn run(stop: &AtomicBool) -> Result<(), String> {
     }
     let model = model.ok_or("missing --device MODEL (see io-test --help)")?;
     let hw = profile(model)?;
+    let seconds = seconds.unwrap_or(if offline { patches.max(1) } else { 10 });
+    let fixed = fpp.is_some();
+    let fpp = fpp.unwrap_or(16);
+    if sweep && latency.is_some() {
+        return Err("choose --sweep or --latency".into());
+    }
+    let latency = latency.unwrap_or(160);
+    let idx = hw
+        .caps
+        .active_rates()
+        .iter()
+        .position(|&r| r == rate)
+        .ok_or("unsupported sample rate")?;
+    let (rx, tx) = hw
+        .caps
+        .channels_for_rate_idx(idx, hw.rx_channels, hw.tx_channels);
+    if !matches!(rate, 48000 | 96000)
+        || rx < 2
+        || tx < 2
+        || !(4..=240 - fpp.min(240)).contains(&latency)
+        || seconds > (u32::MAX / rate) - 3
+        || patches > seconds
+    {
+        return Err(
+            "check stereo rate, duration, patches <= seconds and latency 4..240-fpp".into(),
+        );
+    }
     let mut p = Params {
+        rate,
+        latency,
+        patches,
         seconds,
         fpp,
         tone,
@@ -156,7 +204,10 @@ pub fn run(stop: &AtomicBool) -> Result<(), String> {
         if iface.is_some() || target.is_some() || host.is_some() || p.tone {
             return Err("use --self-test without hardware options".into());
         }
-        return simulation::run(model);
+        if p.patches == 0 {
+            p.patches = 1;
+        }
+        return series(&mut p, sweep, fixed, true, |p, _| simulation::point(p));
     }
     let iface = iface
         .filter(|s| !s.is_empty())
@@ -188,7 +239,62 @@ pub fn run(stop: &AtomicBool) -> Result<(), String> {
         .unwrap_or_default()
         .as_nanos() as u32)
         .max(1);
-    session(&mut link, &mut p, stop, token, false)
+    series(&mut p, sweep, fixed, false, |p, i| {
+        if stop.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        session(
+            &mut link,
+            p,
+            stop,
+            token.wrapping_add(i * 200_000).max(1),
+            false,
+        )
+    })
+}
+
+fn series(
+    p: &mut Params,
+    sweep: bool,
+    fixed: bool,
+    offline: bool,
+    mut point: impl FnMut(&mut Params, u32) -> Result<(), String>,
+) -> Result<(), String> {
+    let caps = profile(p.model)?.caps;
+    let base = p.fpp;
+    let latency = p.latency;
+    let mut index = 0;
+    let mut failures = 0;
+    for fpp in [8, 16, 32] {
+        if (fixed || !(sweep || offline)) && fpp != base {
+            continue;
+        }
+        if !(caps.tx_block_size_min..=caps.tx_block_size_max).contains(&fpp)
+            || !(caps.rx_block_size_min..=caps.rx_block_size_max).contains(&fpp)
+        {
+            continue;
+        }
+        p.fpp = fpp;
+        for &lat in if sweep {
+            &[32, 48, 64, 96, 128, 160][..]
+        } else {
+            std::slice::from_ref(&latency)
+        } {
+            if lat > 240 - fpp {
+                return Err(format!("latency {lat} out of range for fpp {fpp}"));
+            }
+            p.latency = lat;
+            match point(p, index) {
+                Err(e) if sweep && e == "measurement failed" => failures += 1,
+                other => other?,
+            }
+            index += 1;
+        }
+    }
+    if failures > 0 || index == 0 {
+        return Err(format!("{failures}/{index} points failed"));
+    }
+    Ok(())
 }
 
 trait Wire {
@@ -216,9 +322,9 @@ impl Wire for Link {
 fn word(b: &[u8], i: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?))
 }
-fn config(p: &Params, token: u32, enable: bool) -> Vec<u8> {
+fn config(p: &Params, token: u32, enable: bool, mirror: bool) -> Vec<u8> {
     let mut b = Vec::with_capacity(92);
-    for v in [1, token, RATE] {
+    for v in [1, token, p.rate] {
         b.extend(v.to_le_bytes())
     }
     b.extend(p.target.0);
@@ -231,8 +337,8 @@ fn config(p: &Params, token: u32, enable: bool) -> Vec<u8> {
     if enable {
         // One stereo stream each way, both addressed to the same laptop.
         for fields in [
-            [0, 0, 4, p.fpp, 160, 0, 2, 0, 1],
-            [0, 4, p.fpp, 160, 2, 0, 0, 1, 1],
+            [0, 0, 4, p.fpp, 160, 0, 2, 0, u16::from(!mirror)],
+            [0, 4, p.fpp, p.latency, 2, 0, 0, 1, 1],
         ] {
             b.extend(p.host.0);
             for v in fields {
@@ -388,7 +494,7 @@ impl<W: Wire> Controller<'_, W> {
         let reply = self.command(
             SVC_STREAM,
             OP_STREAM_SET_CONFIG,
-            &config(self.p, token, enabled),
+            &config(self.p, token, enabled, false),
         )?;
         let count = u32::from(enabled);
         if word(&reply, 8) != Some(token) || word(&reply, 12) != Some(count | count << 16) {
@@ -414,9 +520,17 @@ struct Meter {
     sin: f64,
     cos: f64,
     samples: u64,
+    patches: u32,
+    history: [f64; 2],
+    residual: f64,
+    quiet: u32,
+    quiet_max: u32,
+    leak: [f64; 2],
+    leak_n: u64,
+    mirror_errors: u64,
 }
-fn phase(st: u32) -> f64 {
-    (st % RATE) as f64 * (std::f64::consts::TAU * FREQ / RATE as f64)
+fn phase(st: u32, rate: u32) -> f64 {
+    (st % rate) as f64 * (std::f64::consts::TAU * FREQ / rate as f64)
 }
 fn db(a: f64) -> f64 {
     20.0 * a.max(1e-9).log10()
@@ -438,7 +552,7 @@ impl Meter {
         self.frames += 1;
         true
     }
-    fn observe(&mut self, left: f32, right: f32, time: u32) {
+    fn observe(&mut self, left: f32, right: f32, time: u32, rate: u32, settled: bool) {
         for (i, val) in [left, right].into_iter().enumerate() {
             if !val.is_finite() {
                 self.bad += 1;
@@ -448,7 +562,22 @@ impl Meter {
             self.peak[i] = self.peak[i].max(x.abs());
             self.squares[i] += x * x;
             if i == 0 {
-                let (sin, cos) = phase(time).sin_cos();
+                let (sin, cos) = phase(time, rate).sin_cos();
+                // A stationary sine satisfies this recurrence at any phase/gain.
+                if settled {
+                    let err = x - 2.0 * phase(1, rate).cos() * self.history[0] + self.history[1];
+                    self.residual = self.residual.max(err.abs());
+                    self.quiet = if x.abs() < 0.00005 { self.quiet + 1 } else { 0 };
+                    self.quiet_max = self.quiet_max.max(self.quiet);
+                    if self.patches.is_multiple_of(2) {
+                        self.leak[0] += right as f64 * sin;
+                        self.leak[1] += right as f64 * cos;
+                        self.leak_n += 1;
+                    } else if left != right {
+                        self.mirror_errors += 1;
+                    }
+                }
+                self.history = [x, self.history[0]];
                 self.sin += x * sin;
                 self.cos += x * cos;
             }
@@ -474,8 +603,8 @@ fn audio_frame(
         for (k, x) in left[..usize::from(p.fpp)].iter_mut().enumerate() {
             let pos = elapsed + k as u32;
             let envelope =
-                (pos.min((p.seconds * RATE).saturating_sub(pos)).min(480) as f64) / 480.0;
-            *x = (LEVEL * phase(pos).sin() * envelope) as f32;
+                (pos.min((p.seconds * p.rate).saturating_sub(pos)).min(480) as f64) / 480.0;
+            *x = (LEVEL * phase(pos, p.rate).sin() * envelope) as f32;
         }
     }
     let mut payload = [0; 320];
@@ -490,7 +619,20 @@ fn audio_frame(
     send(w, p, &payload[..n])
 }
 
-fn measure(w: &mut impl Wire, p: &Params, token: u32, stop: &AtomicBool) -> Result<Meter, String> {
+enum Pending {
+    Idle,
+    Config(u32),
+    Activate(u32),
+    Armed(u32, u32),
+}
+
+fn measure(
+    w: &mut impl Wire,
+    p: &Params,
+    mut token: u32,
+    stop: &AtomicBool,
+    seq: &mut u32,
+) -> Result<Meter, String> {
     let start = Instant::now();
     let mut last = start;
     let mut first = None;
@@ -498,8 +640,10 @@ fn measure(w: &mut impl Wire, p: &Params, token: u32, stop: &AtomicBool) -> Resu
     let mut buf = [0; MAX_ETH_FRAME_LEN];
     let mut ch = [[0f32; 32]; 2];
     // Ignore the analog mute/relay settling period, then measure for the requested duration.
-    let warm = RATE;
-    let span = p.seconds * RATE;
+    let warm = p.rate;
+    let span = p.seconds * p.rate;
+    let mut pending = Pending::Idle;
+    let mut deadline = start;
     let mut sent = 0;
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -509,6 +653,9 @@ fn measure(w: &mut impl Wire, p: &Params, token: u32, stop: &AtomicBool) -> Resu
             || start.elapsed() > Duration::from_secs(u64::from(p.seconds) + 6)
         {
             return Err(format!("audio timeout after {} valid packets; check SoundGrid primary, clock, port and RX filter",m.frames));
+        }
+        if !matches!(pending, Pending::Idle) && Instant::now() > deadline {
+            return Err("patch timeout".into());
         }
         let Some(n) = w.recv(&mut buf)? else { continue };
         let Some(f) = parse_eth_frame(&buf[..n]) else {
@@ -522,12 +669,67 @@ fn measure(w: &mut impl Wire, p: &Params, token: u32, stop: &AtomicBool) -> Resu
         {
             continue;
         }
+        // Handle control acknowledgements inline. A blocking command would
+        // starve the return stream for the entire control round trip.
+        if let Some(h) = CommonHeader::decode(f.payload) {
+            if h.is_reply()
+                && h.src_port == DEV_PORT_BASE + SVC_STREAM
+                && h.dst_port == SVC_STREAM
+                && h.cookie_a == *seq
+            {
+                let b = &f.payload[HEADER_LEN..];
+                if word(b, 0) != Some(STATUS_OK) {
+                    return Err("patch refused".into());
+                }
+                match pending {
+                    Pending::Config(next) if h.opcode == OP_STREAM_SET_CONFIG => {
+                        if word(b, 8) != Some(next) || word(b, 12) != Some(0x10001) {
+                            return Err("patch config mismatch".into());
+                        }
+                        *seq = seq.wrapping_add(1);
+                        let mut body = [0; 6];
+                        body[..4].copy_from_slice(&next.to_le_bytes());
+                        send(
+                            w,
+                            p,
+                            &request(SVC_STREAM, OP_STREAM_ACTIVATE_CONFIG, *seq, &body),
+                        )?;
+                        pending = Pending::Activate(next);
+                    }
+                    Pending::Activate(next) if h.opcode == OP_STREAM_ACTIVATE_CONFIG => {
+                        pending =
+                            Pending::Armed(next, word(b, 4).ok_or("missing patch activation")?);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+        }
         let Some(pkt) = parse_audio_packet(f.payload) else {
             continue;
         };
         let h = pkt.header;
-        if h.config_token != token || h.stream_id != 0 {
+        if h.stream_id != 0 {
             continue;
+        }
+        if let Pending::Armed(next, at) = pending {
+            if h.sample_time.wrapping_sub(at) < 0x80000000 {
+                if h.config_token != next {
+                    return Err(format!(
+                        "wrong token at ST {} (scheduled {at})",
+                        h.sample_time
+                    ));
+                }
+                token = next;
+                m.patches += 1;
+                pending = Pending::Idle;
+            }
+        }
+        if h.config_token != token {
+            if first.is_none() {
+                continue;
+            }
+            return Err("unexpected audio token".into());
         }
         if h.fpp != p.fpp || pkt.samples_raw.len() != usize::from(p.fpp) * 8 {
             return Err("unexpected audio packet dimensions".into());
@@ -539,7 +741,7 @@ fn measure(w: &mut impl Wire, p: &Params, token: u32, stop: &AtomicBool) -> Resu
         let pos = h
             .sample_time
             .wrapping_sub(*first.get_or_insert(h.sample_time));
-        if pos > span + warm + RATE {
+        if pos > span + warm + p.rate {
             return Err("unexpected sample clock jump".into());
         }
         let elapsed = pos.saturating_sub(warm);
@@ -558,12 +760,37 @@ fn measure(w: &mut impl Wire, p: &Params, token: u32, stop: &AtomicBool) -> Resu
         if pos < warm || elapsed >= span {
             continue;
         }
+        if m.patches < p.patches
+            && matches!(pending, Pending::Idle)
+            && elapsed >= m.patches * p.rate + p.rate / 4
+        {
+            let next = token.wrapping_add(1).max(1);
+            *seq = seq.wrapping_add(1);
+            send(
+                w,
+                p,
+                &request(
+                    SVC_STREAM,
+                    OP_STREAM_SET_CONFIG,
+                    *seq,
+                    &config(p, next, true, m.patches.is_multiple_of(2)),
+                ),
+            )?;
+            pending = Pending::Config(next);
+            deadline = Instant::now() + Duration::from_secs(1);
+        }
         for (i, channel) in ch.iter_mut().enumerate() {
             pkt.read_channel_f32(i, channel)
                 .ok_or("short stereo packet")?;
         }
         for k in 0..usize::from(p.fpp) {
-            m.observe(ch[0][k], ch[1][k], elapsed + k as u32);
+            m.observe(
+                ch[0][k],
+                ch[1][k],
+                elapsed + k as u32,
+                p.rate,
+                elapsed > p.rate / 10 && elapsed < span - p.rate / 20,
+            );
         }
         sent += 1;
     }
@@ -590,10 +817,12 @@ fn session(
     .command(SVC_DEV, OP_DEV_PRESENCE, &[])?;
     p.target = Mac(detected.try_into().map_err(|_| "invalid target address")?);
     eprintln!(
-        "[io-test] device={} target={} 48000 Hz stereo fpp={} {}{}",
+        "[io-test] device={} target={} {} Hz stereo fpp={} latency={} {}{}",
         p.model.name(),
         p.target,
+        p.rate,
         p.fpp,
+        p.latency,
         if offline { "SIMULATED " } else { "" },
         if p.tone {
             "997 Hz OUT1 -> IN1"
@@ -626,19 +855,19 @@ fn session(
         let mut clock = p.target.0.to_vec();
         let hw = profile(p.model)?;
         clock.extend([hw.own_clock_class, hw.own_clock_prio]);
-        clock.extend(RATE.to_le_bytes());
+        clock.extend(p.rate.to_le_bytes());
         clock.extend([0; 4]);
         c.command(SVC_CLOCK, OP_CLOCK_ANNOUNCE_MASTER, &clock)?;
         configured = true;
         let at = c.route(token, true)?;
         eprintln!("[io-test] token={token:08x} activation={at}, warming up for 1 s");
-        measure(c.wire, p, token, stop)
+        measure(c.wire, p, token, stop, &mut c.seq)
     })();
     let drops = c.wire.drops().zip(before).map(|(a, b)| a.saturating_sub(b));
     c.cleaning = true;
     let mut cleaned = true;
     if configured {
-        if let Err(e) = c.route(token.wrapping_add(1).max(1), false) {
+        if let Err(e) = c.route(token.wrapping_add(100_000).max(1), false) {
             eprintln!("warning: clearing routes: {e}");
             cleaned = false;
         } else if !offline {
@@ -652,21 +881,36 @@ fn session(
     let m = result?;
     let rms = m.squares.map(|v| (v / m.samples.max(1) as f64).sqrt());
     let level = m.tone_peak();
-    let tone_ok = level > 0.0001 && level > rms[0] && m.peak[0] < 0.999;
+    let leak = 2.0 * m.leak[0].hypot(m.leak[1]) / m.leak_n.max(1) as f64;
+    let tone_ok = m.quiet_max < p.rate / 1000
+        && m.residual < level * 0.25
+        && leak < level * 0.1
+        && level > 0.0001
+        && level > rms[0]
+        && m.peak[0] < 0.999;
     let pass = cleaned
+        && m.mirror_errors == 0
         && m.gaps == 0
         && m.bad == 0
         && m.late == 0
         && drops.unwrap_or(0) == 0
-        && m.samples == u64::from(p.seconds) * u64::from(RATE)
+        && m.samples == u64::from(p.seconds) * u64::from(p.rate)
+        && m.patches == p.patches
         && (!p.tone || tone_ok);
     println!(
-        r#"{{"test":"io","device":"{}","simulated":{},"target":"{}","mode":"{}","rate":48000,"fpp":{},"frames_each_way":{},"samples_measured":{},"gaps":{},"missing_samples":{},"duplicate_or_late":{},"nonfinite":{},"capture_drops":{},"input_rms_dbfs":[{:.2},{:.2}],"input_peak_dbfs":[{:.2},{:.2}],"in1_997_dbfs":{:.2},"cleanup_ack":{},"pass":{}}}"#,
+        r#"{{"test":"io","device":"{}","simulated":{},"target":"{}","mode":"{}","rate":{},"fpp":{},"rx_latency":{},"patches":{},"residual_peak_dbfs":{:.2},"quiet_max_samples":{},"in2_997_dbfs":{:.2},"mirror_errors":{},"frames_each_way":{},"samples_measured":{},"gaps":{},"missing_samples":{},"duplicate_or_late":{},"nonfinite":{},"capture_drops":{},"input_rms_dbfs":[{:.2},{:.2}],"input_peak_dbfs":[{:.2},{:.2}],"in1_997_dbfs":{:.2},"cleanup_ack":{},"pass":{}}}"#,
         p.model.name(),
         offline,
         p.target,
         if p.tone { "analog" } else { "digital" },
+        p.rate,
         p.fpp,
+        p.latency,
+        m.patches,
+        db(m.residual),
+        m.quiet_max,
+        db(leak),
+        m.mirror_errors,
         m.frames,
         m.samples,
         m.gaps,
@@ -685,7 +929,12 @@ fn session(
     if pass {
         Ok(())
     } else {
-        Err("measurement or cleanup failed; see JSON counters".into())
+        Err(if cleaned {
+            "measurement failed"
+        } else {
+            "cleanup failed"
+        }
+        .into())
     }
 }
 

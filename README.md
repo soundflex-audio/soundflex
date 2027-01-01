@@ -50,7 +50,7 @@ soundflex-debug --help
 Select the remote hardware profile with `--device` on a dedicated wired link.
 Use the device's advertised SoundGrid identity. For example, S32flex in
 SoundGrid mode identifies as `dspro-sg4000`. Use `io-test --help` for eligible
-stereo profiles. The selected device is the 48 kHz master. The host supplies control and stereo audio.
+stereo profiles. The selected device is the clock master at 48 kHz by default. The host supplies control and stereo audio.
 No LV1, DSP server or desktop session is required. On Windows install Npcap
 and use the adapter name to the right of `|` in `list-ifaces`.
 
@@ -77,6 +77,28 @@ unclipped 997 Hz component on IN 1 above -80 dBFS.
 
 ```powershell
 .\soundflex-debug.exe io-test --device dspro-sg4000 --iface $nic --target auto --loopback --duration 30
+```
+
+Use `--rate 96000` with a compatible device. `--latency N` sets the requested
+device receive delay in samples (default 160). `--sweep` repeats the session at
+32, 48, 64, 96, 128 and 160 samples for each supported packet size (8, 16, 32).
+Specify `--fpp` to restrict the sweep. Each point claims and releases the same
+device. A failed measurement is reported and the sweep continues. A control,
+transport or cleanup error stops the run.
+
+`--patches N` changes the second capture slot once per second, alternating
+between IN 1 and IN 2. Slot one stays on IN 1. The host checks the token at
+the scheduled sample time and compares both slots when mirrored. Use a
+duration of at least N seconds per point. Leave IN 2 quiet and disconnected.
+With `--loopback`, after settling, a quiet interval of at least 1 ms below
+−86 dBFS, a sine prediction error above 25% of the tone amplitude, or 997 Hz
+leakage on IN 2 above −20 dB relative to IN 1 fails the measurement. These
+are bench thresholds. The reported RX latency is a setting, not a measured
+round trip. The offline peer simulates a delay of at least one packet.
+
+```powershell
+.\soundflex-debug.exe io-test --device dspro-sg4000 --self-test --sweep --patches 2 --rate 96000
+.\soundflex-debug.exe io-test --device dspro-sg4000 --iface $nic --target auto --loopback --sweep --duration 10 --patches 8
 ```
 
 The default packet size is 16 samples. Use `--fpp 8` or `--fpp 32` to vary it.

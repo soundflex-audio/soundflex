@@ -11,7 +11,10 @@ struct Peer {
     time: u64,
     st: u32,
     echo: Vec<u8>,
+    delay: VecDeque<u8>,
     fpp: u16,
+    active: u32,
+    mirror: bool,
 }
 impl Peer {
     fn new(model: DeviceChoice, fpp: u16) -> Self {
@@ -24,7 +27,10 @@ impl Peer {
             time: 0,
             st: u32::MAX - 1599,
             echo: vec![],
+            delay: VecDeque::new(),
             fpp,
+            active: 0,
+            mirror: false,
         }
     }
 }
@@ -32,15 +38,23 @@ impl Wire for Peer {
     fn send(&mut self, b: &[u8]) -> Result<(), String> {
         let f = parse_eth_frame(b).ok_or("invalid outbound Ethernet frame")?;
         if let Some(pkt) = parse_audio_packet(f.payload) {
-            if pkt.header.config_token != self.node.running_token()
+            if pkt.header.config_token != self.active
                 || pkt.header.sample_time != self.st.wrapping_sub(u32::from(self.fpp))
             {
                 return Err("inconsistent audio timestamp or token".into());
             }
             self.echo = f.payload.to_vec();
+            // One packet already elapses between send and recv. Queue the
+            // balance in planar sample bytes, including non-integral packets.
+            for x in &mut self.echo[34..34 + 4 * self.fpp as usize] {
+                self.delay.push_back(*x);
+                *x = self.delay.pop_front().unwrap();
+            }
             return Ok(());
         }
-        self.time += 2000;
+        if self.active == 0 {
+            self.time += 2000;
+        }
         self.node.handle_frame(&f, self.time, |r| {
             let mut reply = vec![0; MAX_ETH_FRAME_LEN];
             let n = r.encode_eth(DUT, &mut reply).unwrap();
@@ -54,27 +68,48 @@ impl Wire for Peer {
             b[..reply.len()].copy_from_slice(&reply);
             return Ok(Some(reply.len()));
         }
-        self.time += 5000;
+        if self.active == 0 {
+            self.time += 5000;
+        } else {
+            let delta = self.st.wrapping_sub(self.node.sample_time_now(self.time));
+            if delta > 64 {
+                return Err(format!("bad simulated clock delta {delta}"));
+            }
+            self.time +=
+                (u64::from(delta) * 1_000_000).div_ceil(u64::from(self.node.sample_rate()));
+        }
         self.node.tick(self.time, |_| {});
         let Some(cfg) = self.node.active_config() else {
             return Ok(None);
         };
-        if self.node.running_token() != cfg.token
-            || !self.node.is_clock_master()
-            || cfg.tx_count == 0
-        {
+        if self.node.running_token() == 0 || !self.node.is_clock_master() || cfg.tx_count == 0 {
             return Ok(None);
         }
         let tx = &cfg.tx_streams()[0];
         let rx = cfg.rx_streams().first().ok_or("no RX")?;
         if tx.dst_mac != HOST
             || rx.src_mac != HOST
-            || tx.channels() != [0, 1]
+            || !(tx.channels() == [0, 1] || tx.channels() == [0, 0])
             || rx.map().len() != 2
             || tx.fpp != self.fpp
             || rx.fpp != self.fpp
         {
             return Err("wrong simulated routes".into());
+        }
+        if self.active == 0 {
+            self.st = self.node.sample_time_now(self.time);
+            self.delay
+                .resize(4 * rx.latency_samples.saturating_sub(self.fpp) as usize, 0);
+        }
+        // The hardware bank selects by sample timestamp. The control task's
+        // microsecond deadline can be observed one poll later.
+        if self
+            .node
+            .activation()
+            .is_some_and(|(token, at)| token == cfg.token && self.st.wrapping_sub(at) < 0x8000_0000)
+        {
+            self.active = cfg.token;
+            self.mirror = tx.channels() == [0, 0];
         }
         if self.echo.is_empty() {
             let zero = [0f32; 32];
@@ -92,30 +127,31 @@ impl Wire for Peer {
             .unwrap();
             self.echo.truncate(n);
         }
+        self.echo[14..18].copy_from_slice(&self.active.to_le_bytes());
+        if self.mirror {
+            let end = 34 + 4 * self.fpp as usize;
+            self.echo.copy_within(34..end, end);
+        }
         self.echo[26..30].copy_from_slice(&self.st.to_le_bytes());
         self.st = self.st.wrapping_add(u32::from(self.fpp));
         Ok(encode_eth_frame(DUT, HOST, None, &self.echo, b))
     }
 }
-pub(super) fn run(model: DeviceChoice) -> Result<(), String> {
-    for fpp in [8, 16, 32] {
-        let mut peer = Peer::new(model, fpp);
-        let mut p = Params {
-            target: DUT,
-            fpp,
-            tone: true,
-            seconds: 1,
-            ..Params::new(model)
-        };
-        session(&mut peer, &mut p, &AtomicBool::new(false), 0x1a2b3c4d, true)?;
-        if peer.node.owner().is_some()
-            || peer
-                .node
-                .active_config()
-                .is_none_or(|cfg| cfg.tx_count != 0 || cfg.rx_count != 0)
-        {
-            return Err("simulated cleanup failed".into());
-        }
+pub(super) fn point(p: &mut Params) -> Result<(), String> {
+    let mut peer = Peer::new(p.model, p.fpp);
+    p.target = DUT;
+    p.tone = true;
+    session(&mut peer, p, &AtomicBool::new(false), 0x1a2b3c4d, true)?;
+    if peer.delay.len() != 4 * p.latency.saturating_sub(p.fpp) as usize {
+        return Err("simulated RX latency mismatch".into());
+    }
+    if peer.node.owner().is_some()
+        || peer
+            .node
+            .active_config()
+            .is_none_or(|cfg| cfg.tx_count != 0 || cfg.rx_count != 0)
+    {
+        return Err("simulated cleanup failed".into());
     }
     Ok(())
 }
@@ -128,6 +164,8 @@ mod tests {
         drop_reply: Option<(u16, u8)>,
         silent: bool,
         ambiguous: bool,
+        fault: Option<&'static str>,
+        packets: u32,
     }
     impl Wire for Fault {
         fn send(&mut self, b: &[u8]) -> Result<(), String> {
@@ -149,7 +187,26 @@ mod tests {
             Ok(())
         }
         fn recv(&mut self, b: &mut [u8]) -> Result<Option<usize>, String> {
-            self.peer.recv(b)
+            let Some(n) = self.peer.recv(b)? else {
+                return Ok(None);
+            };
+            let frame = parse_eth_frame(&b[..n]).unwrap();
+            if let Some(audio) = parse_audio_packet(frame.payload) {
+                self.packets += 1;
+                let off = n - audio.samples_raw.len();
+                let mid = off + audio.samples_raw.len() / 2;
+                match self.fault {
+                    Some("dropout") if (4000..4010).contains(&self.packets) => b[off..mid].fill(0),
+                    Some("spike") if self.packets == 4000 => {
+                        b[off..off + 4].copy_from_slice(&0.4f32.to_le_bytes())
+                    }
+                    Some("mirror") if self.peer.mirror => b[mid..n].fill(0),
+                    Some("leak") if !self.peer.mirror => b.copy_within(off..mid, mid),
+                    Some("token") if self.peer.mirror => b[off - 20] ^= 1,
+                    _ => {}
+                }
+            }
+            Ok(Some(n))
         }
     }
     fn faulty() -> Fault {
@@ -158,6 +215,8 @@ mod tests {
             drop_reply: None,
             silent: false,
             ambiguous: false,
+            fault: None,
+            packets: 0,
         }
     }
     fn bench() -> Params {
@@ -166,6 +225,22 @@ mod tests {
             seconds: 1,
             tone: true,
             ..Params::new(DeviceChoice::DigiGridD)
+        }
+    }
+    #[test]
+    fn injected_audio_and_route_faults_fail_and_release() {
+        for fault in ["dropout", "spike", "mirror", "leak", "token"] {
+            let mut w = faulty();
+            w.fault = Some(fault);
+            let mut p = bench();
+            p.patches = 1;
+            let e = session(&mut w, &mut p, &AtomicBool::new(false), 123, true).unwrap_err();
+            if fault == "token" {
+                assert!(e.contains("wrong token"), "{e}");
+            } else {
+                assert_eq!(e, "measurement failed", "{fault}");
+            }
+            assert_eq!(w.peer.node.owner(), None);
         }
     }
     #[test]
@@ -245,7 +320,12 @@ mod tests {
     fn offline() {
         for &(_, model) in DeviceChoice::MODELS {
             if profile(model).is_ok() {
-                run(model).unwrap();
+                let mut p = Params {
+                    seconds: 2,
+                    patches: 2,
+                    ..Params::new(model)
+                };
+                series(&mut p, false, false, true, |p, _| point(p)).unwrap();
             }
         }
     }
@@ -258,7 +338,7 @@ mod tests {
         assert!(!m.accept(u32::MAX - 15, 16));
         assert!(m.accept(48, 16));
         assert_eq!((m.late, m.gaps, m.missing), (2, 1, 32));
-        m.observe(f32::NAN, f32::INFINITY, 48);
+        m.observe(f32::NAN, f32::INFINITY, 48, RATE, false);
         assert_eq!(m.bad, 2);
     }
 }
