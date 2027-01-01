@@ -101,8 +101,36 @@ round trip. The offline peer simulates a delay of at least one packet.
 .\soundflex-debug.exe io-test --device dspro-sg4000 --iface $nic --target auto --loopback --sweep --duration 10 --patches 8
 ```
 
+For S32flex builds supporting the extended `Q` counters on Windows,
+add `--rx-stats s32:COM6` with the actual USB CDC port. Close other terminal
+programs first. This explicitly selects a counter reader, independent of the
+advertised `--device` model. The tool reads the console before claiming the
+device and after release, checks the final empty-route token, and includes
+the `receiver` object in JSON. The test fails on missing packets, early or
+late arrivals, token mismatches, playback misses, stalls, TX loss or control
+drops. Unrelated Ethernet rejects are excluded. Use a dedicated bench
+because the counters cover the whole receiver. A null `receiver` means
+only host-side checks were performed.
+
 The default packet size is 16 samples. Use `--fpp 8` or `--fpp 32` to vary it.
 One second of warmup and 100 ms of silent tail surround the measurement.
+On normal shutdown, the test continues returning silence until the scheduled
+empty route takes effect. Interrupts and errors use best-effort cleanup.
+
+`--tx-lead N` optionally schedules generated samples N samples ahead of the
+incoming device timestamps (default zero). N must be a multiple of the packet
+size. The lead plus receive latency plus packet size must fit in 240 samples.
+Only generated silence or the built-in test tone can be sent ahead this way.
+Use `--cpu LIST` to pin the test thread, for example `--cpu 4`.
+On Windows, `host_max_age_us` measures the largest interval from capture to
+just before return submission using system time. Clock corrections can affect
+this estimate. If any packet has already exhausted the receive latency plus
+TX lead, `host_over_budget` increments and the test fails. A null maximum
+means timing was unavailable. This check excludes wire and device delays.
+The JSON reports `tx_lead` separately from `rx_latency`. Compare equal total
+timing budgets when evaluating different settings. Host `pass` alone cannot
+confirm delivery to the device. Check receiver diagnostics for late packets
+and playback underruns.
 JSON summaries go to stdout, progress and failures to stderr. Check the exit
 code as well as `pass`; setup or transport failure can exit before a summary.
 

@@ -18,11 +18,13 @@ const HOST: Mac = Mac([2, 0, 0, 0, 0, 0x99]);
 const FREQ: f64 = 997.0;
 const LEVEL: f64 = 0.03162277660168379; // -30 dBFS peak
 const HELP: &str = r#"soundflex-debug io-test --device MODEL --iface NAME --target MAC|auto [--duration 10] [--fpp 8|16|32]
-                         [--mac HOST_MAC] [--transport auto|npcap|...] [--loopback]
-                         [--rate 48000|96000] [--patches N] [--latency SAMPLES | --sweep]
+                         [--rx-stats s32:COM6] [--cpu LIST] [--mac HOST_MAC] [--transport auto|npcap|...] [--loopback]
+                         [--rate 48000|96000] [--patches N] [--tx-lead SAMPLES] [--latency SAMPLES | --sweep]
 soundflex-debug io-test --device MODEL --self-test
 
 Dedicated bench only. Replaces current routes and selects the device as master (default 48000 Hz).
+--rx-stats s32:COM6 adds device-side pass criteria using an explicit Windows USB console.
+--tx-lead advances generated TX timestamps by whole packets (default 0).
 --patches N switches the second capture slot between IN 2 and IN 1 once per second.
 --sweep runs 32/48/64/96/128/160 sample RX latency at each supported fpp (or just --fpp).
 Duration is per point. Digital checks packet continuity only. Use loopback to check audio.
@@ -42,6 +44,8 @@ struct Params {
     rate: u32,
     patches: u32,
     latency: u16,
+    tx_lead: u16,
+    rx_stats: Option<String>,
     seconds: u32,
     tone: bool,
 }
@@ -55,6 +59,8 @@ impl Params {
             rate: RATE,
             patches: 0,
             latency: 160,
+            tx_lead: 0,
+            rx_stats: None,
             seconds: 10,
             tone: false,
         }
@@ -111,6 +117,7 @@ pub fn run(stop: &AtomicBool) -> Result<(), String> {
     let mut seconds = None;
     let mut fpp = None;
     let mut latency = None;
+    let mut tx_lead = 0;
     let mut sweep = false;
     let mut patches = 0;
     let mut rate = RATE;
@@ -119,6 +126,8 @@ pub fn run(stop: &AtomicBool) -> Result<(), String> {
     let mut choice = TransportChoice::Auto;
     let mut target = None;
     let mut host = None;
+    let mut affinity = None;
+    let mut rx_stats = None;
     let mut offline = false;
     while let Some(flag) = args.next() {
         let mut val = || {
@@ -142,10 +151,13 @@ pub fn run(stop: &AtomicBool) -> Result<(), String> {
                     mac(&v)?
                 });
             }
+            "--rx-stats" => rx_stats = Some(val()?),
+            "--cpu" => affinity = Some(soundflex_runtime::parse_cpu_mask(&val()?)?),
             "--mac" => host = Some(mac(&val()?)?),
             "--duration" => seconds = Some(val()?.parse().map_err(|_| "expected whole seconds")?),
             "--fpp" => fpp = Some(val()?.parse().map_err(|_| "invalid fpp")?),
             "--sweep" => sweep = true,
+            "--tx-lead" => tx_lead = val()?.parse().map_err(|_| "invalid tx lead")?,
             "--latency" => latency = Some(val()?.parse().map_err(|_| "invalid latency")?),
             "--patches" => patches = val()?.parse().map_err(|_| "invalid patch count")?,
             "--rate" => rate = val()?.parse().map_err(|_| "invalid rate")?,
@@ -184,8 +196,10 @@ pub fn run(stop: &AtomicBool) -> Result<(), String> {
         );
     }
     let mut p = Params {
+        rx_stats,
         rate,
         latency,
+        tx_lead,
         patches,
         seconds,
         fpp,
@@ -200,8 +214,23 @@ pub fn run(stop: &AtomicBool) -> Result<(), String> {
     if !(1..=86400).contains(&p.seconds) || !matches!(p.fpp, 8 | 16 | 32) {
         return Err("duration must be 1..86400 seconds and fpp 8, 16 or 32".into());
     }
+    let max_fpp = if !fixed && (offline || sweep) {
+        32
+    } else {
+        fpp
+    };
+    let max_lat = if sweep { 160 } else { latency };
+    if !tx_lead.is_multiple_of(max_fpp) || tx_lead.saturating_add(max_lat) > 240 - max_fpp {
+        return Err("tx lead must be packet aligned and lead + latency + fpp <= 240".into());
+    }
     if offline {
-        if iface.is_some() || target.is_some() || host.is_some() || p.tone {
+        if p.rx_stats.is_some()
+            || affinity.is_some()
+            || iface.is_some()
+            || target.is_some()
+            || host.is_some()
+            || p.tone
+        {
             return Err("use --self-test without hardware options".into());
         }
         if p.patches == 0 {
@@ -227,6 +256,9 @@ pub fn run(stop: &AtomicBool) -> Result<(), String> {
         return Err("host and target cannot share a MAC".into());
     }
     let _rt = RtGuard::enter_pro_audio();
+    if let Some(mask) = affinity {
+        soundflex_runtime::set_current_thread_affinity(mask).map_err(|e| e.to_string())?;
+    }
     let mut link = Link::open(&TransportConfig::new(
         iface,
         choice,
@@ -300,6 +332,9 @@ fn series(
 trait Wire {
     fn send(&mut self, b: &[u8]) -> Result<(), String>;
     fn recv(&mut self, b: &mut [u8]) -> Result<Option<usize>, String>;
+    fn recv_timed(&mut self, b: &mut [u8]) -> Result<Option<(usize, Option<u64>)>, String> {
+        self.recv(b).map(|n| n.map(|n| (n, None)))
+    }
     fn drops(&self) -> Option<u64> {
         None
     }
@@ -311,6 +346,12 @@ impl Wire for Link {
     fn recv(&mut self, b: &mut [u8]) -> Result<Option<usize>, String> {
         self.recv_into(b)
             .map(|v| v.map(|(n, _)| n))
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(windows)]
+    fn recv_timed(&mut self, b: &mut [u8]) -> Result<Option<(usize, Option<u64>)>, String> {
+        self.recv_into(b)
+            .map(|v| v.map(|(n, ts)| (n, Some(ts))))
             .map_err(|e| e.to_string())
     }
     fn drops(&self) -> Option<u64> {
@@ -528,6 +569,8 @@ struct Meter {
     leak: [f64; 2],
     leak_n: u64,
     mirror_errors: u64,
+    max_age_us: Option<u64>,
+    over_budget: u64,
 }
 fn phase(st: u32, rate: u32) -> f64 {
     (st % rate) as f64 * (std::f64::consts::TAU * FREQ / rate as f64)
@@ -536,6 +579,12 @@ fn db(a: f64) -> f64 {
     20.0 * a.max(1e-9).log10()
 }
 impl Meter {
+    fn host_age(&mut self, us: u64, p: &Params) {
+        self.max_age_us = Some(self.max_age_us.unwrap_or(0).max(us));
+        if us.saturating_mul(u64::from(p.rate)) >= u64::from(p.latency + p.tx_lead) * 1_000_000 {
+            self.over_budget += 1;
+        }
+    }
     fn accept(&mut self, st: u32, fpp: u16) -> bool {
         if let Some(last) = self.last {
             let delta = st.wrapping_sub(last);
@@ -643,6 +692,8 @@ fn measure(
     let warm = p.rate;
     let span = p.seconds * p.rate;
     let mut pending = Pending::Idle;
+    let mut draining = false;
+    let clear_token = token.wrapping_add(100_000).max(1);
     let mut deadline = start;
     let mut sent = 0;
     loop {
@@ -657,7 +708,9 @@ fn measure(
         if !matches!(pending, Pending::Idle) && Instant::now() > deadline {
             return Err("patch timeout".into());
         }
-        let Some(n) = w.recv(&mut buf)? else { continue };
+        let Some((n, capture_us)) = w.recv_timed(&mut buf)? else {
+            continue;
+        };
         let Some(f) = parse_eth_frame(&buf[..n]) else {
             continue;
         };
@@ -683,7 +736,9 @@ fn measure(
                 }
                 match pending {
                     Pending::Config(next) if h.opcode == OP_STREAM_SET_CONFIG => {
-                        if word(b, 8) != Some(next) || word(b, 12) != Some(0x10001) {
+                        if word(b, 8) != Some(next)
+                            || word(b, 12) != Some(if draining { 0 } else { 0x10001 })
+                        {
                             return Err("patch config mismatch".into());
                         }
                         *seq = seq.wrapping_add(1);
@@ -712,7 +767,20 @@ fn measure(
         if h.stream_id != 0 {
             continue;
         }
+        // Generated samples may be queued ahead of the device capture clock.
+        // Select the bank by each direction's own timestamp, including wrap.
+        let tx_st = h.sample_time.wrapping_add(p.tx_lead.into());
+        let mut tx_token = token;
+        let mut last_tx = false;
         if let Pending::Armed(next, at) = pending {
+            if draining {
+                if tx_st.wrapping_sub(at) < 0x8000_0000 {
+                    return Err("missed scheduled shutdown boundary".into());
+                }
+                last_tx = at.wrapping_sub(tx_st) <= u32::from(p.fpp);
+            } else if tx_st.wrapping_sub(at) < 0x8000_0000 {
+                tx_token = next;
+            }
             if h.sample_time.wrapping_sub(at) < 0x80000000 {
                 if h.config_token != next {
                     return Err(format!(
@@ -745,17 +813,46 @@ fn measure(
             return Err("unexpected sample clock jump".into());
         }
         let elapsed = pos.saturating_sub(warm);
+        // Npcap timestamps are UNIX microseconds. Age before submission is
+        // a lower bound: wire time and device processing are still ahead.
+        if let Some(ts) = capture_us.filter(|&ts| ts != 0) {
+            if let Some(us) = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|d| (d.as_micros() as u64).checked_sub(ts))
+            {
+                m.host_age(us, p);
+            }
+        }
         // Use the device clock, never a Windows sleep or a wall-clock packet schedule.
         audio_frame(
             w,
             p,
-            token,
-            h.sample_time,
+            tx_token,
+            tx_st,
             elapsed,
             pos < warm || elapsed >= span,
         )?;
-        if elapsed >= span + 4800 {
+        if last_tx {
             break;
+        }
+        // Keep streaming while the device acknowledges and schedules empty
+        // routes. Stopping before ACT_ST starves the last ~235 ms of playback.
+        if elapsed >= span + p.rate / 10 && matches!(pending, Pending::Idle) {
+            draining = true;
+            *seq = seq.wrapping_add(1);
+            send(
+                w,
+                p,
+                &request(
+                    SVC_STREAM,
+                    OP_STREAM_SET_CONFIG,
+                    *seq,
+                    &config(p, clear_token, false, false),
+                ),
+            )?;
+            pending = Pending::Config(clear_token);
+            deadline = Instant::now() + Duration::from_secs(1);
         }
         if pos < warm || elapsed >= span {
             continue;
@@ -807,6 +904,7 @@ fn session(
     token: u32,
     offline: bool,
 ) -> Result<(), String> {
+    let receiver = p.rx_stats.as_deref().map(receiver::start).transpose()?;
     let detected = Controller {
         wire: w,
         p,
@@ -866,19 +964,26 @@ fn session(
     let drops = c.wire.drops().zip(before).map(|(a, b)| a.saturating_sub(b));
     c.cleaning = true;
     let mut cleaned = true;
-    if configured {
-        if let Err(e) = c.route(token.wrapping_add(100_000).max(1), false) {
+    if configured && result.is_err() {
+        if let Err(e) = c.route(token.wrapping_add(100_001).max(1), false) {
             eprintln!("warning: clearing routes: {e}");
             cleaned = false;
         } else if !offline {
             std::thread::sleep(Duration::from_millis(300));
         }
     }
+    if result.is_ok() && !offline {
+        // Allow the final queued packet and bank swap to complete.
+        std::thread::sleep(Duration::from_millis(10));
+    }
     if let Err(e) = c.command(SVC_DEV, OP_DEV_RELEASE, &[]) {
         eprintln!("warning: release: {e}");
         cleaned = false;
     }
     let m = result?;
+    let device = receiver
+        .map(|r| r.finish(token.wrapping_add(100_000).max(1), m.frames))
+        .transpose()?;
     let rms = m.squares.map(|v| (v / m.samples.max(1) as f64).sqrt());
     let level = m.tone_peak();
     let leak = 2.0 * m.leak[0].hypot(m.leak[1]) / m.leak_n.max(1) as f64;
@@ -889,6 +994,8 @@ fn session(
         && level > rms[0]
         && m.peak[0] < 0.999;
     let pass = cleaned
+        && device.as_ref().is_none_or(|(pass, _)| *pass)
+        && m.over_budget == 0
         && m.mirror_errors == 0
         && m.gaps == 0
         && m.bad == 0
@@ -898,7 +1005,7 @@ fn session(
         && m.patches == p.patches
         && (!p.tone || tone_ok);
     println!(
-        r#"{{"test":"io","device":"{}","simulated":{},"target":"{}","mode":"{}","rate":{},"fpp":{},"rx_latency":{},"patches":{},"residual_peak_dbfs":{:.2},"quiet_max_samples":{},"in2_997_dbfs":{:.2},"mirror_errors":{},"frames_each_way":{},"samples_measured":{},"gaps":{},"missing_samples":{},"duplicate_or_late":{},"nonfinite":{},"capture_drops":{},"input_rms_dbfs":[{:.2},{:.2}],"input_peak_dbfs":[{:.2},{:.2}],"in1_997_dbfs":{:.2},"cleanup_ack":{},"pass":{}}}"#,
+        r#"{{"test":"io","device":"{}","simulated":{},"target":"{}","mode":"{}","rate":{},"fpp":{},"rx_latency":{},"tx_lead":{},"host_max_age_us":{},"host_over_budget":{},"patches":{},"residual_peak_dbfs":{:.2},"quiet_max_samples":{},"in2_997_dbfs":{:.2},"mirror_errors":{},"frames_each_way":{},"samples_measured":{},"gaps":{},"missing_samples":{},"duplicate_or_late":{},"nonfinite":{},"capture_drops":{},"input_rms_dbfs":[{:.2},{:.2}],"input_peak_dbfs":[{:.2},{:.2}],"in1_997_dbfs":{:.2},"receiver":{},"cleanup_ack":{},"pass":{}}}"#,
         p.model.name(),
         offline,
         p.target,
@@ -906,6 +1013,10 @@ fn session(
         p.rate,
         p.fpp,
         p.latency,
+        p.tx_lead,
+        m.max_age_us
+            .map_or_else(|| "null".to_string(), |v| v.to_string()),
+        m.over_budget,
         m.patches,
         db(m.residual),
         m.quiet_max,
@@ -923,6 +1034,7 @@ fn session(
         db(m.peak[0]),
         db(m.peak[1]),
         db(level),
+        device.as_ref().map_or("null", |(_, json)| json.as_str()),
         cleaned,
         pass
     );
@@ -938,4 +1050,5 @@ fn session(
     }
 }
 
+mod receiver;
 mod simulation;

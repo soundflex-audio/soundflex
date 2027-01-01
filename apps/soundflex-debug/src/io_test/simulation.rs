@@ -14,6 +14,7 @@ struct Peer {
     delay: VecDeque<u8>,
     fpp: u16,
     active: u32,
+    lead: u16,
     mirror: bool,
 }
 impl Peer {
@@ -30,6 +31,7 @@ impl Peer {
             delay: VecDeque::new(),
             fpp,
             active: 0,
+            lead: 0,
             mirror: false,
         }
     }
@@ -38,9 +40,16 @@ impl Wire for Peer {
     fn send(&mut self, b: &[u8]) -> Result<(), String> {
         let f = parse_eth_frame(b).ok_or("invalid outbound Ethernet frame")?;
         if let Some(pkt) = parse_audio_packet(f.payload) {
-            if pkt.header.config_token != self.active
-                || pkt.header.sample_time != self.st.wrapping_sub(u32::from(self.fpp))
-            {
+            let at_st = self
+                .st
+                .wrapping_sub(u32::from(self.fpp))
+                .wrapping_add(self.lead.into());
+            let expect = self
+                .node
+                .activation()
+                .filter(|(_, at)| at_st.wrapping_sub(*at) < 0x80000000)
+                .map_or(self.active, |(tok, _)| tok);
+            if pkt.header.config_token != expect || pkt.header.sample_time != at_st {
                 return Err("inconsistent audio timestamp or token".into());
             }
             self.echo = f.payload.to_vec();
@@ -82,34 +91,46 @@ impl Wire for Peer {
         let Some(cfg) = self.node.active_config() else {
             return Ok(None);
         };
-        if self.node.running_token() == 0 || !self.node.is_clock_master() || cfg.tx_count == 0 {
+        if self.node.running_token() == 0 || !self.node.is_clock_master() {
             return Ok(None);
         }
-        let tx = &cfg.tx_streams()[0];
-        let rx = cfg.rx_streams().first().ok_or("no RX")?;
-        if tx.dst_mac != HOST
-            || rx.src_mac != HOST
-            || !(tx.channels() == [0, 1] || tx.channels() == [0, 0])
-            || rx.map().len() != 2
-            || tx.fpp != self.fpp
-            || rx.fpp != self.fpp
-        {
-            return Err("wrong simulated routes".into());
-        }
-        if self.active == 0 {
-            self.st = self.node.sample_time_now(self.time);
-            self.delay
-                .resize(4 * rx.latency_samples.saturating_sub(self.fpp) as usize, 0);
-        }
-        // The hardware bank selects by sample timestamp. The control task's
-        // microsecond deadline can be observed one poll later.
-        if self
-            .node
-            .activation()
-            .is_some_and(|(token, at)| token == cfg.token && self.st.wrapping_sub(at) < 0x8000_0000)
-        {
-            self.active = cfg.token;
-            self.mirror = tx.channels() == [0, 0];
+        if cfg.tx_count == 0 {
+            // SET_CONFIG stages an empty table while the old one keeps running.
+            if self.active == 0
+                || self
+                    .node
+                    .activation()
+                    .is_some_and(|(t, at)| t == cfg.token && self.st.wrapping_sub(at) < 0x80000000)
+            {
+                return Ok(None);
+            }
+        } else {
+            let tx = &cfg.tx_streams()[0];
+            let rx = cfg.rx_streams().first().ok_or("no RX")?;
+            if tx.dst_mac != HOST
+                || rx.src_mac != HOST
+                || !(tx.channels() == [0, 1] || tx.channels() == [0, 0])
+                || rx.map().len() != 2
+                || tx.fpp != self.fpp
+                || rx.fpp != self.fpp
+            {
+                return Err("wrong simulated routes".into());
+            }
+            if self.active == 0 {
+                self.st = self.node.sample_time_now(self.time);
+                self.delay.resize(
+                    4 * (rx.latency_samples + self.lead).saturating_sub(self.fpp) as usize,
+                    0,
+                );
+            }
+            // The hardware bank selects by sample timestamp. The control task's
+            // microsecond deadline can be observed one poll later.
+            if self.node.activation().is_some_and(|(token, at)| {
+                token == cfg.token && self.st.wrapping_sub(at) < 0x8000_0000
+            }) {
+                self.active = cfg.token;
+                self.mirror = tx.channels() == [0, 0];
+            }
         }
         if self.echo.is_empty() {
             let zero = [0f32; 32];
@@ -139,10 +160,16 @@ impl Wire for Peer {
 }
 pub(super) fn point(p: &mut Params) -> Result<(), String> {
     let mut peer = Peer::new(p.model, p.fpp);
+    peer.lead = p.tx_lead;
     p.target = DUT;
     p.tone = true;
     session(&mut peer, p, &AtomicBool::new(false), 0x1a2b3c4d, true)?;
-    if peer.delay.len() != 4 * p.latency.saturating_sub(p.fpp) as usize {
+    let (_, at) = peer.node.activation().ok_or("missing cleanup activation")?;
+    let end = peer.st.wrapping_add(p.tx_lead.into());
+    if end.wrapping_sub(at) >= u32::from(p.fpp) {
+        return Err("return stream did not reach scheduled cleanup".into());
+    }
+    if peer.delay.len() != 4 * (p.latency + p.tx_lead).saturating_sub(p.fpp) as usize {
         return Err("simulated RX latency mismatch".into());
     }
     if peer.node.owner().is_some()
@@ -328,6 +355,35 @@ mod tests {
                 series(&mut p, false, false, true, |p, _| point(p)).unwrap();
             }
         }
+    }
+    #[test]
+    fn queued_playout_switches_token_before_capture_and_drains() {
+        let mut p = Params {
+            rate: 96000,
+            fpp: 16,
+            latency: 64,
+            tx_lead: 128,
+            patches: 2,
+            seconds: 2,
+            ..Params::new(DeviceChoice::DsproSg4000)
+        };
+        point(&mut p).unwrap();
+    }
+    #[test]
+    fn host_deadline_counts_use_rate_and_queued_samples() {
+        let mut p = bench();
+        p.rate = 96000;
+        p.latency = 64;
+        let mut m = Meter::default();
+        m.host_age(666, &p);
+        m.host_age(667, &p);
+        assert_eq!(m.over_budget, 1);
+        p.tx_lead = 128;
+        m.host_age(1999, &p);
+        assert_eq!(m.over_budget, 1);
+        m.host_age(2000, &p);
+        assert_eq!(m.over_budget, 2);
+        assert_eq!(m.max_age_us, Some(2000));
     }
     #[test]
     fn discontinuities_and_wrap() {
