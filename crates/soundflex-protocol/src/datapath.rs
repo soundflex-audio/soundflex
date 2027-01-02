@@ -390,9 +390,20 @@ impl Stream {
 struct ChMask([u32; 4]);
 impl ChMask {
     const EMPTY: Self = Self([0; 4]);
+    const ALL: Self = Self([u32::MAX; 4]);
     #[inline(always)]
     fn set(&mut self, ch: usize) {
         self.0[ch >> 5] |= 1u32 << (ch & 31);
+    }
+    #[inline(always)]
+    fn clear(&mut self, ch: usize) {
+        self.0[ch >> 5] &= !(1u32 << (ch & 31));
+    }
+    #[inline(always)]
+    fn or_assign(&mut self, other: Self) {
+        for i in 0..4 {
+            self.0[i] |= other.0[i];
+        }
     }
     #[inline(always)]
     fn get(&self, ch: usize) -> bool {
@@ -668,6 +679,8 @@ pub struct AudioDatapath<'a> {
     proc_next: Option<i64>,
     rx_floor: Option<i64>,
     tx_floor: i64,
+    rx_dirty: ChMask,
+    tx_dirty: ChMask,
     reset: bool,
     dirty: bool,
     audio_due: Option<u64>,
@@ -708,6 +721,8 @@ impl<'a> AudioDatapath<'a> {
             proc_next: None,
             rx_floor: None,
             tx_floor: 0,
+            rx_dirty: ChMask::ALL,
+            tx_dirty: ChMask::ALL,
             reset: true,
             dirty: false,
             audio_due: None,
@@ -735,6 +750,8 @@ impl<'a> AudioDatapath<'a> {
         self.tx_clock = tx_clock;
         self.stats = DatapathStats::EMPTY;
         self.stats.active_rate = self.core.sample_rate();
+        self.rx_dirty = ChMask::ALL;
+        self.tx_dirty = ChMask::ALL;
         self.stop();
         self.generation = 0;
         self.latest = 0;
@@ -764,8 +781,18 @@ impl<'a> AudioDatapath<'a> {
     }
     #[cfg_attr(feature = "inline-hotpath", cold, inline(never))]
     fn clear(&mut self) {
-        self.storage.rx.fill(0.);
-        self.storage.tx.fill(0.);
+        let stride = self.storage.stride;
+        for ch in 0..self.storage.channels {
+            let base = ch * stride;
+            if self.rx_dirty.get(ch) {
+                self.storage.rx[base..base + stride].fill(0.);
+            }
+            if self.tx_dirty.get(ch) {
+                self.storage.tx[base..base + stride].fill(0.);
+            }
+        }
+        self.rx_dirty = ChMask::EMPTY;
+        self.tx_dirty = ChMask::EMPTY;
         self.reset = true;
         self.rx_floor = None;
         self.used = 0;
@@ -1100,6 +1127,7 @@ impl<'a> AudioDatapath<'a> {
                 .iter()
                 .zip(pkt.samples_raw.chunks_exact(bytes))
             {
+                self.rx_dirty.set(ch as usize);
                 let mut off = 0;
                 for range in span.parts(ch as usize, self.storage.stride) {
                     let n = range.len() * 4;
@@ -1210,12 +1238,19 @@ impl<'a> AudioDatapath<'a> {
     #[cfg_attr(feature = "inline-hotpath", cold, inline(never))]
     fn resync_advance(&mut self, floor: i64, st: i64, generation: u64) {
         let span = Span::new(&self.storage, floor, (st - floor) as usize);
+        let stride = self.storage.stride;
         for ch in 0..self.storage.channels {
-            for r in span.parts(ch, self.storage.stride) {
-                self.storage.rx[r].fill(0.);
+            if self.rx_dirty.get(ch) {
+                for r in span.parts(ch, stride) {
+                    self.storage.rx[r].fill(0.);
+                }
+            }
+            if self.tx_dirty.get(ch) {
+                let base = ch * stride;
+                self.storage.tx[base..base + stride].fill(0.);
             }
         }
-        self.storage.tx.fill(0.);
+        self.tx_dirty = ChMask::EMPTY;
         self.reset = true;
         let mut kept = 0usize;
         let mut max_end = st;
@@ -1338,8 +1373,10 @@ impl<'a> AudioDatapath<'a> {
             } else if desired > floor {
                 let span = Span::new(&self.storage, floor, (desired - floor) as usize);
                 for ch in 0..self.storage.channels {
-                    for r in span.parts(ch, self.storage.stride) {
-                        self.storage.rx[r].fill(0.);
+                    if self.rx_dirty.get(ch) {
+                        for r in span.parts(ch, self.storage.stride) {
+                            self.storage.rx[r].fill(0.);
+                        }
                     }
                 }
             }
@@ -1351,8 +1388,9 @@ impl<'a> AudioDatapath<'a> {
             let old_mask = self.routes[old].rx_mask;
             let new_mask = route.rx_mask;
             for ch in 0..before.max(route.width) {
-                if old_mask.get(ch) && !new_mask.get(ch) {
+                if old_mask.get(ch) && !new_mask.get(ch) && self.rx_dirty.get(ch) {
                     self.storage.rx[ch * stride..(ch + 1) * stride].fill(0.);
+                    self.rx_dirty.clear(ch);
                 }
             }
             if route.width != before || self.proc_next != Some(desired) {
@@ -1515,6 +1553,7 @@ impl<'a> AudioDatapath<'a> {
                         &mut self.stats,
                         &mut self.reset,
                     );
+                    self.tx_dirty.or_assign(r.tx_mask);
                     p += step;
                     blocks += 1;
                 }
@@ -1721,5 +1760,180 @@ impl AudioStorage<'_> {
             }
         }
         (eth::pad_frame(wire, off), peak)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate std;
+    use crate::audio::{encode_audio_packet, AudioPacketHeader};
+    use crate::driver::DriverIdentity;
+    use crate::eth::encode_eth_frame;
+    use crate::header::{
+        CommonHeader, HEADER_LEN, OP_STREAM_SET_CONFIG, PROTO_VERSION, SVC_STREAM, SVC_VER_STREAM,
+    };
+    use std::vec;
+    use std::vec::Vec;
+
+    fn set_cfg_eth(
+        our: Mac,
+        ctrl: Mac,
+        peer: Mac,
+        tok: u32,
+        tx_chs: &[u16],
+        rx_map: &[(u16, u16)],
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&tok.to_le_bytes());
+        body.extend_from_slice(&48_000u32.to_le_bytes());
+        body.extend_from_slice(&peer.0);
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&[0x11u8; 16]);
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&1u16.to_le_bytes());
+        let start = body.len();
+        body.extend_from_slice(&peer.0);
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&7u16.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&32u16.to_le_bytes());
+        body.extend_from_slice(&0x0380u16.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&(tx_chs.len() as u16).to_le_bytes());
+        for &c in tx_chs {
+            body.extend_from_slice(&c.to_le_bytes());
+        }
+        while (body.len() - start) % 4 != 0 {
+            body.push(0);
+        }
+        body.extend_from_slice(&peer.0);
+        body.extend_from_slice(&3u16.to_le_bytes());
+        body.extend_from_slice(&0x0004u16.to_le_bytes());
+        body.extend_from_slice(&32u16.to_le_bytes());
+        body.extend_from_slice(&0x0380u16.to_le_bytes());
+        body.extend_from_slice(&(rx_map.len() as u16).to_le_bytes());
+        for &(sc, lc) in rx_map {
+            body.extend_from_slice(&sc.to_le_bytes());
+            body.extend_from_slice(&lc.to_le_bytes());
+        }
+        let hdr = CommonHeader {
+            proto_version: PROTO_VERSION,
+            context_id: 1,
+            service_version: SVC_VER_STREAM,
+            src_port: SVC_STREAM,
+            dst_port: 0x64 + SVC_STREAM,
+            opcode: OP_STREAM_SET_CONFIG,
+            msg_class: 0,
+            reserved: 0,
+            cookie_a: 1,
+            cookie_b: 2,
+        };
+        let mut payload = vec![0u8; HEADER_LEN + body.len()];
+        hdr.encode(&mut payload[..HEADER_LEN]).unwrap();
+        payload[HEADER_LEN..].copy_from_slice(&body);
+        let mut wire = vec![0u8; 1518];
+        let n = encode_eth_frame(ctrl, our, None, &payload, &mut wire).unwrap();
+        wire.truncate(n);
+        wire
+    }
+
+    fn audio_eth(peer: Mac, our: Mac, tok: u32, st: u32, ch_count: usize, val: f32) -> Vec<u8> {
+        let ch = [val; 32];
+        let refs: Vec<&[f32]> = (0..ch_count).map(|_| &ch[..]).collect();
+        let hdr = AudioPacketHeader {
+            config_token: tok,
+            sample_time: st,
+            fpp: 32,
+            stream_id: 3,
+        };
+        let mut payload = vec![0u8; 1518];
+        let plen = encode_audio_packet(&hdr, &refs, &mut payload).unwrap();
+        let mut wire = vec![0u8; 1518];
+        let n = encode_eth_frame(peer, our, None, &payload[..plen], &mut wire).unwrap();
+        wire.truncate(n);
+        wire
+    }
+
+    #[test]
+    fn dirty_channel_clear_only_touches_dirty_rows() {
+        let our = Mac([0x02, 0, 0, 0, 0, 0x99]);
+        let ctrl = Mac([0x02, 0, 0, 0, 0, 0x02]);
+        let peer = Mac([0x02, 0, 0, 0, 0, 0x04]);
+        let ring = 4096usize;
+        let mut rx = vec![99.0f32; 8 * ring];
+        let mut tx = vec![88.0f32; 8 * ring];
+        let mut dp = AudioDatapath::new_unconfigured();
+        let prof = NodeProfile::software_driver(
+            DriverIdentity::new(our, "test-dirty", "17.3.37.122", 8).unwrap(),
+        );
+        dp.init_in_place(
+            AudioStorage::try_new(&mut rx, &mut tx, 8, ring).unwrap(),
+            prof,
+            0,
+            TxClockMode::Recovered,
+        )
+        .unwrap();
+        // Initial init_in_place sanitizes every channel once.
+        assert!(dp.storage.rx.iter().all(|&v| v == 0.0));
+        assert!(dp.storage.tx.iter().all(|&v| v == 0.0));
+        assert!(!dp.rx_dirty.get(0) && !dp.rx_dirty.get(7));
+        assert!(!dp.tx_dirty.get(0) && !dp.tx_dirty.get(7));
+
+        // Plant sentinels across entire untouched rows 3..8.
+        dp.storage.rx[3 * ring..8 * ring].fill(456.0);
+        dp.storage.tx[3 * ring..8 * ring].fill(789.0);
+
+        // Configure ch 0..3 via real ingest + drive so production paths set dirty masks.
+        let cfg1 = set_cfg_eth(our, ctrl, peer, 1, &[0, 1, 2], &[(0x0f00, 0), (0x0f01, 1), (0x0f02, 2)]);
+        dp.ingest(&cfg1, 1_000, |_| Ok::<_, ()>(())).unwrap();
+        dp.drive(1_000, &mut Processing::Passthrough, |_| Ok::<_, ()>(())).unwrap();
+
+        let p1 = audio_eth(peer, our, 1, 0x10_0000, 3, 0.5);
+        dp.ingest(&p1, 2_000, |_| Ok::<_, ()>(())).unwrap();
+        dp.drive(2_000, &mut Processing::Passthrough, |_| Ok::<_, ()>(())).unwrap();
+        for ch in 0..3 {
+            assert!(dp.rx_dirty.get(ch) && dp.tx_dirty.get(ch));
+        }
+        for ch in 3..8 {
+            assert!(!dp.rx_dirty.get(ch) && !dp.tx_dirty.get(ch));
+        }
+
+        // resync_advance clears only dirty rx prefix and dirty tx rows while keeping rx_dirty set.
+        let p2 = audio_eth(peer, our, 1, 0x10_0020, 3, 0.25);
+        dp.ingest(&p2, 2_500, |_| Ok::<_, ()>(())).unwrap();
+        let active_gen = dp.routes[dp.active.unwrap()].generation;
+        dp.resync_advance(0x10_0020, 0x10_0040, active_gen);
+        for ch in 0..3 {
+            assert!(dp.rx_dirty.get(ch));
+            assert!(!dp.tx_dirty.get(ch));
+            assert!(dp.storage.tx[ch * ring..(ch + 1) * ring].iter().all(|&v| v == 0.0));
+        }
+        assert!(dp.storage.rx[3 * ring..8 * ring].iter().all(|&v| v == 456.0));
+        assert!(dp.storage.tx[3 * ring..8 * ring].iter().all(|&v| v == 789.0));
+
+        // Shrinking active route via activate() zeroes dropped rx channels 1..3 and clears their rx_dirty bits.
+        let cfg2 = set_cfg_eth(our, ctrl, peer, 2, &[0], &[(0x0f00, 0)]);
+        dp.ingest(&cfg2, 3_000, |_| Ok::<_, ()>(())).unwrap();
+        let p3 = audio_eth(peer, our, 2, 0x10_0060, 1, 0.75);
+        dp.ingest(&p3, 3_500, |_| Ok::<_, ()>(())).unwrap();
+        dp.drive(3_500, &mut Processing::Passthrough, |_| Ok::<_, ()>(())).unwrap();
+        assert!(dp.rx_dirty.get(0));
+        for ch in 1..3 {
+            assert!(!dp.rx_dirty.get(ch));
+            assert!(dp.storage.rx[ch * ring..(ch + 1) * ring].iter().all(|&v| v == 0.0));
+        }
+        assert!(dp.storage.rx[3 * ring..8 * ring].iter().all(|&v| v == 456.0));
+        assert!(dp.storage.tx[3 * ring..8 * ring].iter().all(|&v| v == 789.0));
+
+        // clear() zeroes remaining dirty rows and leaves full untouched rows intact.
+        dp.clear();
+        assert!(dp.storage.rx[0..ring].iter().all(|&v| v == 0.0));
+        assert!(dp.storage.tx[0..ring].iter().all(|&v| v == 0.0));
+        assert!(dp.storage.rx[3 * ring..8 * ring].iter().all(|&v| v == 456.0));
+        assert!(dp.storage.tx[3 * ring..8 * ring].iter().all(|&v| v == 789.0));
+        assert!(!dp.rx_dirty.get(0) && !dp.tx_dirty.get(0));
     }
 }
